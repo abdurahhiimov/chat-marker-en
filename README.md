@@ -1,5 +1,7 @@
 # Chat Marker
 
+**English** · [Русский](ru/README.md)
+
 A highlighter for the browser. Mark something in a chat with an AI or in an article, and it stays marked when you come back, sorted by topic, in a library you can later just ask questions about.
 
 Ordinary bookmarks save a whole page. This saves the actual thought, with your note on it, a topic, and a link to the exact spot where it was said.
