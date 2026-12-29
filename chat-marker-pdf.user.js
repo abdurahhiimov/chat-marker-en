@@ -14,7 +14,7 @@
 // @match        *://*/*PDF*
 // @match        file:///*pdf*
 // @match        file:///*PDF*
-// @require      https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/vendor/pdfjs-6.5.438.js#sha256=40282fc4a77e902af11479a98b0705e3242376b8c0bb4ca79cce68419565fb24
+// @require      https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/2e4fc4c0a33f209c913a493d4b624dfbfddc3746/vendor/pdfjs-6.5.438.js#sha256=40282fc4a77e902af11479a98b0705e3242376b8c0bb4ca79cce68419565fb24
 // @grant        GM_xmlhttpRequest
 // @connect      self
 // @run-at       document-idle

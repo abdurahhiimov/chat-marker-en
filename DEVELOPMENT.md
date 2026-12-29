@@ -49,4 +49,4 @@ Highlight → Tampermonkey storage → `Downloads/highlights.json` → **merged*
 - **`DASHBOARD_HTML` is JavaScript inside a Python string.** `\n` in JS is written `\\n`, and data goes in through `js()` so that `</script>` can't close the block.
 - **The MCP server's stdout belongs to the protocol.** Print through `log()`, it goes to stderr.
 - **macOS ships bash 3.2.** No empty arrays under `set -u`, and `${name}` in braces before a non-Latin character.
-- **Raising PDF.js:** install the new `pdfjs-dist`, bundle `tools/pdfjs-entry.mjs` with esbuild (`--bundle --format=iife --minify --define:import.meta.url='""'`), put it in `vendor/` under a new name, and update `@require` with its new sha256.
+- **Raising PDF.js:** install the new `pdfjs-dist`, bundle `tools/pdfjs-entry.mjs` with esbuild (`--bundle --format=iife --minify --define:import.meta.url='""'`), put it in `vendor/` under a new name, commit it, then point `@require` at that exact commit with the new sha256.
