@@ -24,36 +24,39 @@ local M = {}
 local HOME = os.getenv("HOME")
 local APP_HOME = HOME .. "/.chatmarker"
 
---- The library root in Google Drive. install.sh writes the path into root.txt,
---- because on Drive it's long and contains an email address.
+local function firstLine(name)
+  local f = io.open(APP_HOME .. "/" .. name, "r")
+  if not f then return "" end
+  local p = (f:read("*l") or ""):gsub("%s+$", "")
+  f:close()
+  return p
+end
+
+--- Both languages live in this file: L("English", "Русский"). The installer writes the choice.
+local RU = firstLine("lang.txt") == "ru"
+local function L(en, ru) return RU and ru or en end
+
+--- The library folder: root.txt from the installer, otherwise the default one.
 local function libraryRoot()
-  local f = io.open(APP_HOME .. "/root.txt", "r")
-  if f then
-    local p = (f:read("*l") or ""):gsub("%s+$", "")
-    f:close()
-    if p ~= "" then return p end
-  end
-  -- fallback if the file isn't there: find it ourselves
-  local out = hs.execute([[ls -d "$HOME/Library/CloudStorage/GoogleDrive-"*/"My Drive/AI Highlights" 2>/dev/null | head -1]])
-  out = (out or ""):gsub("%s+$", "")
-  if out ~= "" then return out end
-  return HOME .. "/AI Highlights"
+  local p = firstLine("root.txt")
+  return p ~= "" and p or HOME .. "/AI Highlights"
 end
 
 local ROOT = libraryRoot()
 local INBOX = ROOT .. "/00 Inbox"
+local DRAFTS = ROOT .. L("/04 Drafts", "/04 Черновики")
 local JSON_FILE = INBOX .. "/desktop.json"
-local MD_FILE = ROOT .. "/04 Drafts/Captured from desktop.md"
+local MD_FILE = DRAFTS .. L("/Captured from desktop.md", "/Захвачено с десктопа.md")
 
 local COLORS = {
-  ["1"] = { id = "yellow", label = "wording" },
-  ["2"] = { id = "green",  label = "idea" },
-  ["3"] = { id = "blue",   label = "fact/method" },
-  ["4"] = { id = "red",    label = "debatable/todo" },
+  ["1"] = { id = "yellow", label = L("wording", "формулировка") },
+  ["2"] = { id = "green",  label = L("idea", "идея") },
+  ["3"] = { id = "blue",   label = L("fact/method", "факт/метод") },
+  ["4"] = { id = "red",    label = L("debatable/todo", "спорно/todo") },
 }
 
 local function ensureVault()
-  hs.execute("mkdir -p '" .. INBOX .. "' '" .. ROOT .. "/04 Drafts'")
+  hs.execute("mkdir -p '" .. INBOX .. "' '" .. DRAFTS .. "'")
 end
 
 --- Rebuild the library in the background so the capture doesn't hang.
@@ -79,7 +82,7 @@ end
 local function writeJson(data)
   local f = io.open(JSON_FILE, "w")
   if not f then
-    hs.alert.show("Couldn't write " .. JSON_FILE)
+    hs.alert.show(L("Couldn't write ", "Не смог записать ") .. JSON_FILE)
     return false
   end
   f:write(hs.json.encode(data, true))
@@ -96,7 +99,7 @@ local function appendMd(entry)
     entry.colorLabel,
     entry.title,
     entry.createdAt:sub(1, 16):gsub("T", " "),
-    entry.note ~= "" and ("\n**Note:** " .. entry.note .. "\n") or ""
+    entry.note ~= "" and (L("\n**Note:** ", "\n**Заметка:** ") .. entry.note .. "\n") or ""
   ))
   f:close()
 end
@@ -150,7 +153,7 @@ end
 --- That gives a link "to the spot" for desktop highlights — file://…#page=N,
 --- and the dashboard opens it in the browser on exactly the right page.
 local function placeLink(app, winTitle)
-  local page = winTitle:match("[Pp]age (%d+)")
+  local page = winTitle:match("[Pp]age (%d+)") or winTitle:match("траница (%d+)")
   if not page then return "", nil end
 
   local url = ""
@@ -174,17 +177,17 @@ local lastCapture = { text = nil, app = nil, at = 0 }
 local function capture(colorId, colorLabel, withNote)
   local text = grabSelection()
   if not text or text:gsub("%s", "") == "" then
-    hs.alert.show("Select some text first")
+    hs.alert.show(L("Select some text first", "Сначала выдели текст"))
     return
   end
 
   local app = hs.application.frontmostApplication()
-  local appName = app and app:name() or "unknown"
+  local appName = app and app:name() or L("unknown", "неизвестно")
 
   local nowSec = hs.timer.secondsSinceEpoch()
   if text == lastCapture.text and appName == lastCapture.app
      and (nowSec - lastCapture.at) < 3 then
-    hs.alert.show("Already saved", 0.6)
+    hs.alert.show(L("Already saved", "Уже сохранено"), 0.6)
     return
   end
   lastCapture = { text = text, app = appName, at = nowSec }
@@ -199,12 +202,15 @@ local function capture(colorId, colorLabel, withNote)
     -- hs.dialog activates Hammerspoon: if the console is open it'll jump out
     -- over the whole screen. Hide it beforehand.
     if hs.console.hswindow() then hs.closeConsole() end
+    local SAVE = L("Save", "Сохранить")
     local button, input = hs.dialog.textPrompt(
-      "Note on the highlight",
-      text:sub(1, 160) .. (#text > 160 and "…" or "") .. "\n\nA word with a hash, say #hiring, files the highlight under a topic.",
-      "", "Save", "No note"
+      L("Note on the highlight", "Заметка к выдержке"),
+      text:sub(1, 160) .. (#text > 160 and "…" or "") .. 
+        L("\n\nA word with a hash, say #hiring, files the highlight under a topic.",
+          "\n\nСлово с решёткой, например #найм, соберёт выдержку в тему."),
+      "", SAVE, L("No note", "Без заметки")
     )
-    if button == "Save" then note = input or "" end
+    if button == SAVE then note = input or "" end
   end
 
   ensureVault()
@@ -244,16 +250,15 @@ function M.start()
   -- We check right away and ask with the system dialog, so nobody has to guess.
   if not hs.accessibilityState(true) then
     hs.alert.show(
-      "Chat Marker: give Hammerspoon Accessibility\n" ..
-      "Settings → Privacy & Security → Accessibility.\n" ..
-      "Without it the capture hotkeys don't work.", 6)
+      L("Chat Marker: give Hammerspoon Accessibility\nSettings → Privacy & Security → Accessibility.\nWithout it the capture hotkeys don't work.",
+        "Chat Marker: дай Hammerspoon «Универсальный доступ»\nНастройки → Конфиденциальность и безопасность → Универсальный доступ.\nБез этого хоткеи захвата не работают."), 6)
   end
 
   local mods = { "ctrl", "alt", "cmd" }
   for key, c in pairs(COLORS) do
     hs.hotkey.bind(mods, KEYCODES[key], function() capture(c.id, c.label, false) end)
   end
-  hs.hotkey.bind(mods, KEYCODES.n, function() capture("yellow", "wording", true) end)
+  hs.hotkey.bind(mods, KEYCODES.n, function() capture("yellow", COLORS["1"].label, true) end)
   hs.hotkey.bind(mods, KEYCODES.o, function() hs.execute("open '" .. ROOT .. "'") end)
 
   print("[chatmarker] hotkeys bound, library: " .. ROOT)

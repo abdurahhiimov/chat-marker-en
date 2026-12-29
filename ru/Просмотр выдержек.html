@@ -17,7 +17,7 @@
   .wrap { width:100%; max-width:620px; }
   h1 { margin:0 0 6px; font-size:26px; font-weight:650; letter-spacing:-.02em; }
   .sub { color:var(--dim); font-size:14px; margin-bottom:22px; }
-  /* label по умолчанию строчный — без display:block padding и центрирование не работают */
+  /* label is inline by default — without display:block the padding and centering do nothing */
   .drop { display:block; border:1.5px dashed rgba(255,255,255,.22); border-radius:22px; padding:44px 26px;
           text-align:center; cursor:pointer; transition:border-color .15s, background .15s;
           background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.015));
@@ -48,9 +48,9 @@
   <div class="err" id="err"></div>
 
   <div class="hint">
-    Файл берётся из панели маркера в браузере: <code>Alt+H</code> → «Скачать .json».
+    Файл берётся из панели маркера в браузере: <code>Alt+H</code> → «Выгрузить в библиотеку».
     Он падает в «Загрузки».<br>
-    Можно кинуть сразу несколько файлов с разных компьютеров — они сольются, ничего не потеряется.
+    Можно кинуть сразу несколько файлов с разных компьютеров, они сольются, ничего не потеряется.
   </div>
 </div>
 
@@ -117,6 +117,8 @@
          background:var(--glass); border:1px solid rgba(255,255,255,.16); border-radius:18px;
          padding:9px; box-shadow:0 24px 60px rgba(0,0,0,.5);
          -webkit-backdrop-filter:blur(40px) saturate(190%); backdrop-filter:blur(40px) saturate(190%); }
+  .pop[hidden] { display:none; }
+  #aimenu { top:46px; right:22px; width:280px; }
   .rows { max-height:270px; overflow-y:auto; display:flex; flex-direction:column; gap:2px;
           margin-top:8px; padding:3px; border-radius:13px; background:rgba(0,0,0,.24);
           border:1px solid rgba(255,255,255,.07); }
@@ -171,7 +173,13 @@
     <span class="grow"></span>
     <button class="btn" id="copyAll"><svg class='i' viewBox='0 0 24 24'><rect x='8' y='8' width='12' height='12' rx='2'/><path d='M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2'/></svg> Копировать</button>
     <button class="btn" id="dl"><svg class='i' viewBox='0 0 24 24'><path d='M12 4v12M7 11l5 5 5-5M4 20h16'/></svg> Выгрузить как есть</button>
-    <button class="btn primary" id="ask"><svg class='i' viewBox='0 0 24 24'><path d='M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4z'/><path d='M18 16l.9 2.2L21 19l-2.1.8L18 22l-.9-2.2L15 19l2.1-.8z'/></svg> Попросить Claude разобрать</button>
+    <button class="btn primary" id="ask"><svg class='i' viewBox='0 0 24 24'><path d='M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4z'/><path d='M18 16l.9 2.2L21 19l-2.1.8L18 22l-.9-2.2L15 19l2.1-.8z'/></svg> Попросить ИИ разобрать</button>
+    <div class="pop" id="aimenu" hidden><div class="rows" style="margin-top:0">
+      <button class="row" data-ai="claude"><span class="nm">Claude</span></button>
+      <button class="row" data-ai="chatgpt"><span class="nm">ChatGPT</span></button>
+      <button class="row" data-ai="gemini"><span class="nm">Gemini</span></button>
+      <button class="row" data-ai="copy"><span class="nm">Другой: просто скопировать запрос</span></button>
+    </div></div>
   </div>
   <div class="searchbox"><svg class='i' viewBox='0 0 24 24'><circle cx='10.5' cy='10.5' r='6.5'/><path d='M15.5 15.5 21 21'/></svg><input type="search" id="q" placeholder="Поиск по тексту, заметкам, источникам"></div>
   <div class="chips" id="tags"></div>
@@ -181,11 +189,11 @@
 const DATA = __DATA__;
 const PALETTE = __PALETTE__;
 const NOTAG = __NOTAG__;
-const DOCS = new Set(__DOCS__);   // темы, по которым ведётся живой документ
-const GAP = 30 * 60 * 1000;      // перерыв больше получаса — новый заход
+const DOCS = new Set(__DOCS__);   // topics that have a live document
+const GAP = 30 * 60 * 1000;      // a break over half an hour means a new session
 
-/* Фильтр: клик по имени переключает на тему, галочка закрепляет.
-   Закреплённые складываются, текущая добавляется к ним. */
+/* Filter: clicking the name switches to that topic, the checkbox pins it.
+   Pinned ones add up, the current one is added on top of them. */
 const state = { q:"", current:null, pinned:new Set(), menu:false };
 
 const counts = {};
@@ -196,16 +204,16 @@ DATA.forEach(h => (h.g.length ? h.g : ["без темы"]).forEach(t => {
 const byRecent = Object.keys(counts).sort((a,b) => (lastSeen[b]||"").localeCompare(lastSeen[a]||""));
 const colorOf = t => PALETTE[t] || NOTAG;
 
-/* Ссылка «к месту»: текстовый фрагмент браузера. Считается на лету —
-   хранить перекодированную кириллицу в файле было в разы тяжелее текста. */
+/* The "to this spot" link: a browser text fragment. Computed on the fly —
+   storing percent-encoded text in the file was many times heavier than the text. */
 const SPA_HOSTS = /(^|\.)(claude\.ai|chatgpt\.com|chat\.openai\.com|gemini\.google\.com|aistudio\.google\.com)$/i;
 function fragUrl(h) {
   const base = h.u || "";
   if (!base) return "";
   try {
     const u = new URL(base);
-    if (u.protocol === "file:") return base;   // десктопная выдержка: file://…#page=N
-    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    if (!["http:", "https:", "file:"].includes(u.protocol)) return "";
+    if (u.protocol === "file:" || h.p) return base;   // a PDF or a local file: …#page=N is all there is
     if (SPA_HOSTS.test(u.hostname)) return base;
   } catch { return ""; }
   const ex = String(h.t || "").replace(/\s+/g, " ").trim();
@@ -275,11 +283,11 @@ function menuHtml(filter) {
 function fmtSession(ts) {
   const d = new Date(ts);
   const day = d.toLocaleDateString("ru-RU", { day:"numeric", month:"long" });
-  const time = d.toLocaleTimeString("ru-RU", { hour:"2-digit", minute:"2-digit" });
+  const time = d.toLocaleTimeString("ru-RU", { hour:"2-digit", minute:"2-digit", hour12:false });
   return `${day}, ${time}`;
 }
 
-const PAGE_SIZE = 400;                    // карточек за раз: длинные ленты рендерим порциями
+const PAGE_SIZE = 400;                    // cards at a time: long feeds are rendered in chunks
 let shownCount = PAGE_SIZE;
 
 function itemHtml(h, i) {
@@ -292,6 +300,7 @@ function itemHtml(h, i) {
           ${h.g.map(x=>`<span class="tag" data-t="${esc(x)}" style="color:${colorOf(x)}">#${esc(x)}</span>`).join(" ")}
           <span>${esc(h.s)}</span>
           <span>${h.d}</span>
+          ${h.p ? `<span>стр. ${h.p}</span>` : ""}
           ${fragUrl(h) ? `<a href="${esc(fragUrl(h))}" target="_blank" rel="noopener"><svg class='i' viewBox='0 0 24 24'><path d='M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5'/><path d='M14 4h6v6M20 4 11 13'/></svg> к месту</a>` : ""}
           <button data-copy="${i}"><svg class='i' viewBox='0 0 24 24'><rect x='8' y='8' width='12' height='12' rx='2'/><path d='M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2'/></svg> копировать</button>
         </div>
@@ -357,7 +366,11 @@ document.addEventListener("click", e => {
   if (!e.target.closest("#menu")) { if (state.menu) { state.menu = false; chips(); } }
 
   if (e.target.closest("#more")) { shownCount += PAGE_SIZE; return render(true); }
-  if (e.target.closest("#ask")) return askClaude();
+  const aiMenu = document.getElementById("aimenu");
+  if (e.target.closest("#ask")) { aiMenu.hidden = !aiMenu.hidden; return; }
+  aiMenu.hidden = true;
+  const ai = e.target.closest("[data-ai]");
+  if (ai) return askAI(ai.dataset.ai);
   if (e.target.closest("#dl")) return downloadPlain();
   if (e.target.closest("#copyAll")) {
     navigator.clipboard.writeText(asText(rows())); return toast("Тема скопирована");
@@ -393,8 +406,8 @@ function fileName(ext) {
   return `${t} — ${d}.${ext}`;
 }
 
-/* Выгрузить как есть: markdown-конспект из того, что сейчас в фильтре.
-   Без обработки — просто последовательность, как отмечал. */
+/* Download as is: a markdown digest of whatever is in the filter right now.
+   No processing — just the sequence, the way it was marked. */
 function asDoc(list) {
   const head = `# ${topicName()}\n\n_${list.length} выдержек · собрано ${new Date().toLocaleDateString("ru-RU")}_\n\n`;
   let out = head, prev = null;
@@ -404,7 +417,7 @@ function asDoc(list) {
     prev = t;
     out += `**${i+1}.** ${h.t}\n\n`;
     if (h.n) out += `> ✎ ${h.n}\n\n`;
-    const meta = [h.s, h.d].filter(Boolean).join(" · ");
+    const meta = [h.s, h.p ? "стр. " + h.p : "", h.d].filter(Boolean).join(" · ");
     if (meta) out += `<sub>${meta}</sub>`;
     const fu = fragUrl(h);
     if (fu) out += `${meta ? " · " : ""}[к месту](${fu})`;
@@ -427,21 +440,33 @@ function downloadPlain() {
   toast("Файл сохранён в Загрузки");
 }
 
-/* Попросить Claude разобрать: открываем Claude с задачей собрать документ.
-   Данные он возьмёт сам через MCP highlights — здесь только первые выдержки,
-   чтобы разговор начался с контекстом, даже если MCP не подключён. */
-function askClaude() {
+/* Ask an AI to sort it out. Any of them will do: the prompt already carries the
+   highlights, so nothing has to be connected. If the library server is connected,
+   the AI can take the full set from there. */
+const AI_SITES = { chatgpt: "https://chatgpt.com/", gemini: "https://gemini.google.com/app" };
+
+function aiPrompt(r) {
+  const topic = topicName();
+  return `Собери конспект по теме «${topic}» из моих выдержек.\n\n`
+    + `1. Работай по списку ниже. Если к тебе подключена моя библиотека выдержек (инструменты get_topic_map и search_highlights), возьми полный набор оттуда.\n`
+    + `2. Разбери: к чему я шёл, что повторяется, где противоречия, чего не хватает. Цитаты оставь дословно, ссылки на источники сохрани.\n`
+    + `3. Отдай готовый текст документом, который я смогу сохранить.\n\n`
+    + `Мои выдержки в порядке, в котором я их отмечал (${r.length}):\n`
+    + r.map((h, i) => `${i+1}. ${h.t}` + (h.n ? `\n   заметка: ${h.n}` : "")
+        + ((h.s || h.u) ? `\n   источник: ${[h.s, h.p ? "стр. " + h.p : "", h.u].filter(Boolean).join(", ")}` : "")).join("\n");
+}
+
+async function askAI(where) {
   const r = rows();
   if (!r.length) return toast("Нечего разбирать");
-  const topic = topicName();
-  let q = `Собери конспект по теме «${topic}» из моих выдержек.\n\n`
-        + `1. Возьми полную последовательность через MCP highlights: get_topic_map(topic: "${topic}"), при нехватке — search_highlights.\n`
-        + `2. Разбери: к чему я шёл, что повторяется, где противоречия, чего не хватает. Цитаты оставь дословно, ссылки «к месту» сохрани.\n`
-        + `3. Готовый текст положи в Google Doc «${topic} — конспект» в папку AI Highlights через коннектор Google Drive, потом дай ссылку.\n\n`
-        + `Вот эти же выдержки в порядке, в котором я их отмечал (${r.length} шт.):\n`
-        + r.slice(0,60).map((h,i) => `${i+1}. ${h.t}` + (h.n ? ` — заметка: ${h.n}` : "")).join("\n");
-  if (q.length > 13000) q = q.slice(0, 13000);
-  location.href = "claude://claude.ai/new?q=" + encodeURIComponent(q);
+  const q = aiPrompt(r);
+  // open the tab inside the click, otherwise the browser takes it for a popup
+  if (AI_SITES[where]) window.open(AI_SITES[where], "_blank", "noopener");
+  try { await navigator.clipboard.writeText(q); }
+  catch { if (where !== "claude") return toast("Не вышло скопировать запрос"); }
+  // the app link takes about 13 thousand characters; the full prompt is in the clipboard
+  if (where === "claude") location.href = "claude://claude.ai/new?q=" + encodeURIComponent(q.slice(0, 13000));
+  toast("Запрос скопирован. Вставь его в чат");
 }
 
 let qTimer = null;
@@ -451,14 +476,15 @@ chips(); render();
 <\/script></body></html></script>
 <script>
 const NO_TAG_COLOR = "#b0b3ba";
-/* В питоне \w покрывает кириллицу, в JS — нет. Пишем классы явно, иначе
-   темы из хештегов в заметке нашлись бы только у латиницы. */
+/* In python \w covers letters beyond ASCII, in JS it doesn't. Spell the classes
+   out, otherwise topics written as hashtags in a note would only be found in ASCII. */
 const TAG_RE = /#(\p{L}[\p{L}\p{N}_-]{1,39})/gu;
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
-const safeColor = c => (typeof c === "string" && HEX_RE.test(c)) ? c : NO_TAG_COLOR;
+const NAMED_COLORS = { yellow: "#ffd54f", green: "#81c784", blue: "#64b5f6", red: "#ef9a9a" };   // desktop captures
+const safeColor = v => { const c = NAMED_COLORS[v] || v; return (typeof c === "string" && HEX_RE.test(c)) ? c : NO_TAG_COLOR; };
 
-/* Те же правила, что в library.py: новый формат — поле tag, старый — хештеги в заметке. */
+/* The same rules as in library.py: new format has a tag field, old one has hashtags in the note. */
 function tagsOf(h) {
   const raw = h.tag;
   if (typeof raw === "string" && raw.trim()) return [raw.trim().toLowerCase()];
@@ -478,8 +504,8 @@ function fmtOf(h) {
   return ({ bold:["b"], under:["u"], strike:["s"] })[h.style] || [];
 }
 
-/* Слияние нескольких выгрузок — та же логика, что у сборщика: свежая запись
-   побеждает свою старую версию, удаляется только то, у чего есть надгробие. */
+/* Merging several exports — the same logic the builder uses: a fresh record beats
+   its own older version, and only what has a tombstone gets deleted. */
 function mergeAll(files) {
   const byId = new Map(), tagsByName = new Map();
   const dead = new Set(), deadTags = new Set();
@@ -516,9 +542,10 @@ function mergeAll(files) {
 
   const payload = items.map(h => {
     const rawUrl = String(h.url || "");
-    /* У десктопного захвата номер страницы живёт во фрагменте — режем только у веба.
-       Раньше срезали всем, и ссылка «к месту» из «Просмотра» теряла страницу. */
-    const u = rawUrl.startsWith("file:") ? rawUrl : rawUrl.split("#")[0];
+    /* The same as link_base() in library.py: a PDF link is the address plus the page. */
+    const p = Math.max(0, parseInt(h.page, 10) || 0);
+    const u = p && rawUrl ? rawUrl.split("#")[0] + "#page=" + p
+            : rawUrl.startsWith("file:") ? rawUrl : rawUrl.split("#")[0];
     return {
       d: String(h.createdAt || "").slice(0, 10),
       t: String(h.text || ""),
@@ -526,22 +553,23 @@ function mergeAll(files) {
       n: String(h.note || ""),
       s: String(h.title || ""),
       u,
+      p,
       g: tagsOf(h).filter(t => !deadTags.has(t)),
       c: safeColor(h.color),
       ts: String(h.createdAt || ""),
     };
   });
 
-  /* Цвет темы, которой нет в списке тем, берём у её же выдержек — иначе
-     на дашборде она станет серой, хотя на странице была цветной. */
+  /* A topic missing from the tag list takes its color from its own highlights,
+     otherwise it shows up gray on the dashboard though it was colored on the page. */
   for (const h of payload) {
     for (const t of h.g) if (!palette[t] && h.c !== NO_TAG_COLOR) palette[t] = h.c;
   }
   return { payload, palette, docs: docs.sort() };
 }
 
-/* Ровно то же экранирование, что в сборщике: "</" внутри данных закрыло бы
-   скрипт-блок, U+2028/2029 рвут строку в старых движках. */
+/* Exactly the escaping the builder does: "</" inside the data would close the
+   script block, and U+2028/2029 break the string in older engines. */
 const js = v => JSON.stringify(v)
   .replace(/<\//g, "<\\/")
   .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
@@ -549,10 +577,11 @@ const js = v => JSON.stringify(v)
 function show({ payload, palette, docs }) {
   const tpl = document.getElementById("tpl").textContent.split("<\\/script>").join("</" + "script>");
   const page = tpl
-    .replace("__PALETTE__", js(palette))
-    .replace("__NOTAG__", js(NO_TAG_COLOR))
-    .replace("__DOCS__", js(docs))
-    .replace("__DATA__", js(payload));
+    // functions, not strings: in a plain replacement "$&" from somebody's highlight is a command
+    .replace("__PALETTE__", () => js(palette))
+    .replace("__NOTAG__", () => js(NO_TAG_COLOR))
+    .replace("__DOCS__", () => js(docs))
+    .replace("__DATA__", () => js(payload));
   document.open();
   document.write(page);
   document.close();
@@ -588,7 +617,7 @@ document.getElementById("file").addEventListener("change", e => handle(e.target.
   e.preventDefault(); drop.classList.remove("hot");
 }));
 drop.addEventListener("drop", e => handle(e.dataTransfer.files));
-/* Промах мимо рамки не должен открывать файл поверх страницы. */
+/* Missing the frame shouldn't open the file on top of the page. */
 window.addEventListener("dragover", e => e.preventDefault());
 window.addEventListener("drop", e => e.preventDefault());
 </script>

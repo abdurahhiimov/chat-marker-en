@@ -1,0 +1,1 @@
+`pdfjs-6.5.438.js` is [PDF.js](https://github.com/mozilla/pdf.js) by Mozilla, version 6.5.438 (npm `pdfjs-dist`, legacy build), bundled with its worker into one script by `tools/pdfjs-entry.mjs`. License: Apache 2.0, see `LICENSE-pdfjs.txt`.

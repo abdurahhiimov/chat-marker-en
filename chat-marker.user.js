@@ -1,14 +1,17 @@
 // ==UserScript==
 // @name         Chat Marker — highlighter and notes on any page
+// @name:ru      Chat Marker — маркер и заметки на любой странице
 // @namespace    aziz.chatmarker
-// @version      1.2.1
+// @version      2.0.0
 // @description  Highlight text on any site, hang a topic and a style on it, search the whole database, export to your library.
+// @description:ru  Выделяй текст маркером на любом сайте, вешай тему и стиль, ищи по всей базе, выгружай в библиотеку.
 // @author       Aziz
 // @homepageURL  https://github.com/abdurahhiimov/chat-marker-en
 // @supportURL   https://github.com/abdurahhiimov/chat-marker-en/issues
 // @updateURL    https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/chat-marker.user.js
 // @downloadURL  https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/chat-marker.user.js
 // @match        *://*/*
+// @match        file:///*
 // @exclude      *://docs.google.com/*
 // @exclude      *://mail.google.com/*
 // @grant        GM_setValue
@@ -35,6 +38,12 @@
   /* ================================================================== *
    * CONSTANTS
    * ================================================================== */
+
+  /* Interface language. Every visible string is written as L('English', 'Русский')
+     right where it's used, so a fix is made once and both languages get it. */
+  const DEFAULT_LANG = '';      // empty: follow the browser. scripts/build.py fills it in for ru/
+  let LANG = DEFAULT_LANG || (/^ru\b/i.test(navigator.language || '') ? 'ru' : 'en');
+  const L = (en, ru) => (LANG === 'ru' ? ru : en);
 
   const K = {
     db: 'chatmarker.db.v2',
@@ -95,9 +104,9 @@
      They carry no color of their own: underline and strikethrough are drawn in
      the page's own text color, and bold just thickens the font. */
   const FORMATS = [
-    { id: 'b', label: 'Bold',          html: "<b style='font-weight:800'>B</b>" },
-    { id: 'u', label: 'Underline',     html: "<u>U</u>" },
-    { id: 's', label: 'Strikethrough', html: "<s>S</s>" },
+    { id: 'b', get label() { return L('Bold', 'Жирный'); }, html: "<b style='font-weight:800'>B</b>" },
+    { id: 'u', get label() { return L('Underline', 'Подчёркнутый'); }, html: "<u>U</u>" },
+    { id: 's', get label() { return L('Strikethrough', 'Зачёркнутый'); }, html: "<s>S</s>" },
   ];
 
   /* Quick topics that are always offered, even on an empty database. */
@@ -109,12 +118,16 @@
   const GM_ASYNC = !GM_SYNC && typeof GM !== 'undefined' && GM && typeof GM.setValue === 'function';
   const SHARED = GM_SYNC || GM_ASYNC;   // one database for every site, or one per domain
 
+  /* localStorage belongs to the page: whatever we put there, the site can read.
+     Up to 1.2.1 the whole database was mirrored into it, so every site you opened
+     could see every highlight. Now it's used only when the script manager gives no
+     storage of its own, and then it holds only what was marked on that one site. */
   const store = {
     read(key, fallback) {
       try {
         let raw = null;
         if (GM_SYNC) raw = GM_getValue(key, null);
-        if (raw == null) raw = localStorage.getItem(key);
+        else if (!GM_ASYNC) raw = localStorage.getItem(key);
         return raw ? JSON.parse(raw) : fallback;
       } catch (e) {
         console.warn('[ChatMarker] storage read:', e);
@@ -125,25 +138,44 @@
       const raw = JSON.stringify(value);
       try {
         if (GM_SYNC) GM_setValue(key, raw);
-        else if (GM_ASYNC) Promise.resolve(GM.setValue(key, raw)).catch(() => {});
-      } catch { /* the mirror isn't critical */ }
-      try { localStorage.setItem(key, raw); } catch { /* overflow — we'll live */ }
-    },
-    async pullAsync(key) {
-      if (!GM_ASYNC || typeof GM.getValue !== 'function') return null;
-      try {
-        const raw = await GM.getValue(key, null);
-        return raw ? JSON.parse(raw) : null;
-      } catch { return null; }
+        else if (GM_ASYNC) Promise.resolve(GM.setValue(key, raw)).catch(e => console.warn('[ChatMarker] storage write:', e));
+        else localStorage.setItem(key, raw);
+      } catch (e) { console.warn('[ChatMarker] storage write:', e); }
     },
   };
 
-  let DB = store.read(K.db, null);
-  let TAGS = store.read(K.tags, null);
-  let SET = Object.assign(
-    { panelOpen: false, showFab: true, lastTag: null, lastExportCount: 0, limit: 10000 },
-    store.read(K.settings, {})
-  );
+  /** What this page's localStorage still holds from older versions. */
+  function readPageCopy(key) {
+    try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
+  }
+
+  /** Wipe the copies that versions up to 1.2.1 left on the sites you visited. */
+  function wipePageCopies() {
+    if (!SHARED) return;
+    for (const key of [K.db, K.tags, K.settings]) {
+      try { localStorage.removeItem(key); } catch { /* storage is blocked here, so there's no copy */ }
+    }
+  }
+
+  const SET_DEFAULTS = { panelOpen: false, showFab: true, lastTag: null, lastExportCount: 0, limit: 10000 };
+  let rescued = false;      // the base came from the page and isn't in the manager's storage yet
+  let DB = null, TAGS = null, SET = Object.assign({}, SET_DEFAULTS);
+
+  function adopt(db, tags, set) {
+    // nothing in the manager's storage yet: an old version may have left its base on this page
+    if (SHARED && !db) { db = readPageCopy(K.db); tags = tags || readPageCopy(K.tags); rescued = !!db; }
+    DB = db; TAGS = tags;
+    SET = Object.assign({}, SET_DEFAULTS, set || {});
+    if (SET.lang === 'ru' || SET.lang === 'en') LANG = SET.lang;
+  }
+
+  /** Load everything before the interface starts. In Safari the storage is async,
+   *  and starting on an empty base would overwrite the real one on the first save. */
+  async function loadAll() {
+    if (!GM_ASYNC) return adopt(store.read(K.db, null), store.read(K.tags, null), store.read(K.settings, {}));
+    const get = async key => { const raw = await GM.getValue(key, null); return raw ? JSON.parse(raw) : null; };
+    adopt(await get(K.db), await get(K.tags), await get(K.settings));
+  }
 
   /* ---------------- ring buffer ----------------------------------------
    * The browser is a working buffer, not an archive. Once there are more
@@ -178,12 +210,12 @@
 
   /* ---------------- old database migration (color meanings -> tags) -- */
 
-  const LEGACY_TAGS = {
-    yellow: { name: 'wording',   color: '#ffd54f' },
-    green:  { name: 'idea',      color: '#81c784' },
-    blue:   { name: 'fact',      color: '#64b5f6' },
-    red:    { name: 'debatable', color: '#ef9a9a' },
-  };
+  const legacyTags = () => ({
+    yellow: { name: L('wording', 'формулировка'),   color: '#ffd54f' },
+    green:  { name: L('idea', 'идея'),      color: '#81c784' },
+    blue:   { name: L('fact', 'факт'),      color: '#64b5f6' },
+    red:    { name: L('debatable', 'спорно'), color: '#ef9a9a' },
+  });
 
   /** Old records: a mutually exclusive style plus a quote flag → a set of formats. */
   function upgradeFormats() {
@@ -203,18 +235,16 @@
     return touched;
   }
 
-  function migrate() {
-    if (DB && TAGS) return false;
-    DB = DB || { highlights: [] };
-    TAGS = TAGS || { list: [] };
+  function migrate(fresh) {
+    if (!fresh) return false;
 
-    const old = store.read(K.legacyDb, null);
+    const old = store.read(K.legacyDb, null) || readPageCopy(K.legacyDb);
     if (!old || !Array.isArray(old.highlights) || !old.highlights.length) return false;
 
     for (const h of old.highlights) {
       // if the note had a hashtag, that becomes the tag; otherwise take the color's meaning
       const fromNote = (String(h.note || '').match(/#([^\W\d_][\w-]{1,39})/u) || [])[1];
-      const legacy = LEGACY_TAGS[h.color] || LEGACY_TAGS.yellow;
+      const legacy = legacyTags()[h.color] || legacyTags().yellow;
       const name = (fromNote || legacy.name).toLowerCase();
       const tag = ensureTag(name, legacy.color);
       DB.highlights.push({
@@ -350,11 +380,23 @@
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
   const fmtDate = iso => {
-    try { return new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }); }
+    try { return new Date(iso).toLocaleString(L('en-US', 'ru-RU'), { dateStyle: 'medium', timeStyle: 'short' }); }
     catch { return iso; }
   };
 
-  const pageKey = () => location.hostname + '::' + location.pathname;
+  const IS_PDF = document.contentType === 'application/pdf';
+
+  /* A PDF behind an address like /download?id=7 differs from its neighbours only by
+     the query, so there the query is part of the key. */
+  const pageKey = () => location.hostname + '::' + location.pathname
+    + (IS_PDF && !/\.pdf$/i.test(location.pathname) ? location.search : '');
+
+  /** PDF page number: our reader puts it into `page`, a desktop capture into the address. */
+  function pageOf(h) {
+    const n = parseInt(h.page || (/^file:.*#page=(\d+)/.exec(h.url || '') || [])[1], 10);
+    return n > 0 ? n : 0;
+  }
+  const pageLabel = h => (pageOf(h) ? L('p. ', 'стр. ') + pageOf(h) : '');
 
   /* Data from storage and from imports is untrusted: whatever goes into attributes
      and into <style> runs through a filter, not through hoping for the best. */
@@ -369,7 +411,13 @@
 
   function fragmentUrl(h) {
     const base = (h.url || '').split('#')[0];
-    if (!base || !h.anchor) return '';
+    if (!base) return '';
+    if (pageOf(h)) {
+      try { if (['http:', 'https:', 'file:'].includes(new URL(base).protocol)) return base + '#page=' + pageOf(h); }
+      catch { /* not an address */ }
+      return '';
+    }
+    if (!h.anchor) return '';
     try {
       const u = new URL(base);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';   // javascript: and the like
@@ -461,8 +509,28 @@
 
   function charOffsetOfPoint(node, offset) {
     if (!textIndex) return -1;
-    const e = textIndex.nodes.find(x => x.node === node);
-    return e ? e.start + offset : -1;
+    if (node && node.nodeType === Node.TEXT_NODE) {
+      const e = textIndex.nodes.find(x => x.node === node);
+      return e ? e.start + offset : -1;
+    }
+    /* The edge of a selection isn't always inside text: let go of the mouse between
+       words or paragraphs and the browser reports an element. Take the nearest text
+       after that point, otherwise the popup silently never shows up. */
+    const point = document.createRange();
+    try { point.setStart(node, offset); point.collapse(true); } catch { return -1; }
+    for (const e of textIndex.nodes) {
+      try { if (point.comparePoint(e.node, 0) >= 0) return e.start; } catch { /* node left the document */ }
+    }
+    return textIndex.text.length;
+  }
+
+  /** The PDF reader marks every page with data-cm-page. */
+  function pdfPageOf(range) {
+    if (!IS_PDF) return undefined;
+    const n = range.startContainer;
+    const el = n.nodeType === Node.ELEMENT_NODE ? n : n.parentElement;
+    const p = el && el.closest('[data-cm-page]');
+    return (p && parseInt(p.dataset.cmPage, 10)) || undefined;
   }
 
   /* ---------------- anchor: text + context (W3C text-quote) ---------- */
@@ -551,7 +619,7 @@
     const sig = [...colors].sort().join(',');
     if (sig === styleSig) return;
     styleSig = sig;
-    let css = BASE_CSS;
+    let css = '';
     for (const hex of colors) {
       const k = colorKey(hex);
       for (const f of FMT_COMBOS) {
@@ -628,7 +696,7 @@
    * ================================================================== */
 
   const BASE_CSS = `
-    #cm-root { position: fixed; inset: 0; pointer-events: none; z-index: 2147483000;
+    #cm-root { position: absolute; inset: 0; pointer-events: none;
                font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
                color: #e8e8ec; }
     #cm-root * { box-sizing: border-box; }
@@ -643,7 +711,7 @@
     .cm-pop, .cm-panel, .cm-card {
       background:
         linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 45%, rgba(255,255,255,.015)),
-        rgba(18, 19, 24, .38);
+        rgba(18, 19, 24, .80);   /* lighter than this and the buttons vanish on a white page */
       -webkit-backdrop-filter: blur(30px) saturate(165%);
       backdrop-filter: blur(30px) saturate(165%);
       border: 1px solid rgba(255,255,255,.16);
@@ -867,6 +935,16 @@
    * UI SHELL
    * ================================================================== */
 
+  /* The interface lives in a closed shadow root. The panel shows highlights from
+     every site you've been to, so the page you're on must not be able to read it. */
+  const hostEl = document.createElement('div');
+  hostEl.id = 'cm-root';
+  hostEl.style.cssText = 'all: initial !important; position: fixed !important; inset: 0 !important;'
+    + ' display: block !important; pointer-events: none !important; z-index: 2147483000 !important;';
+  const shadow = hostEl.attachShadow({ mode: 'closed' });
+  const uiStyle = document.createElement('style');
+  uiStyle.textContent = BASE_CSS;
+
   const root = document.createElement('div');
   root.id = 'cm-root';
   const barHost = document.createElement('div');
@@ -875,26 +953,29 @@
   const toastHost = document.createElement('div');
   const fab = document.createElement('button');
   fab.className = 'cm-fab';
-  fab.title = 'Highlights (Alt+H)';
   fab.innerHTML = '✎<b>0</b>';
 
   function mount() {
     document.head.appendChild(styleEl);
     ensureColorStyles();
     root.append(barHost, cardHost, panelHost, toastHost, fab);
-    document.body.appendChild(root);
+    shadow.append(uiStyle, root);
+    document.body.appendChild(hostEl);
+    applyLang();
     fab.addEventListener('click', () => togglePanel());
   }
 
-  /* The stylesheet sits in <head> and the interface in <body>. Single-page apps
-     that rewrite <head> on navigation (LinkedIn does) can drop the stylesheet
-     while leaving the interface standing — and then the whole panel, which is
-     always in the DOM and only hidden by CSS, spills across the page as raw
-     text. Cheap to check, so we check. */
+  function applyLang() {
+    hostEl.dataset.lang = LANG;        // the PDF reader takes its language from here
+    fab.title = L('Highlights (Alt+H)', 'Выдержки (Alt+H)');
+  }
+
+  /* Single-page apps that rewrite <head> or <body> on navigation (LinkedIn does)
+     can throw out the highlight colors or the whole interface. Cheap to check. */
   function keepShellAlive() {
     // textContent survives the detach, so the colour rules come back with it
     if (!styleEl.isConnected && document.head) document.head.appendChild(styleEl);
-    if (!root.isConnected && document.body) document.body.appendChild(root);
+    if (!hostEl.isConnected && document.body) document.body.appendChild(hostEl);
   }
 
   function toast(msg) {
@@ -951,7 +1032,6 @@
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return closeBar();
     const range = sel.getRangeAt(0);
-    if (range.startContainer.parentElement && range.startContainer.parentElement.closest('#cm-root')) return closeBar();
     const text = sel.toString();
     if (!text || text.trim().length < 2) return closeBar();
 
@@ -1037,14 +1117,14 @@
   function formatRow() {
     const on = id => (pending.fmt || []).includes(id) ? 'on' : '';
     return `<div class="cm-styles">
-      <button class="cm-st cm-swatch" data-act="palette" title="Highlight color">
+      <button class="cm-st cm-swatch" data-act="palette" title="${L('Highlight color', 'Цвет выделения')}">
         <span style="background:${pendingColor()}"></span></button>
       <span class="cm-sep"></span>
       ${FORMATS.map(f => `<button class="cm-st ${on(f.id)}" data-fmt="${f.id}" title="${f.label}">${f.html}</button>`).join('')}
       <span class="cm-sep"></span>
-      <button class="cm-st ${barMode === 'new' ? 'on' : ''}" data-act="new" title="New topic">＋</button>
+      <button class="cm-st ${barMode === 'new' ? 'on' : ''}" data-act="new" title="${L('New topic', 'Новая тема')}">＋</button>
       ${pending.overlap.length
-        ? '<button class="cm-st cm-del" data-act="unmark" title="Remove highlight">' + ERASER_SVG + 'delete</button>'
+        ? L('<button class="cm-st cm-del" data-act="unmark" title="Remove highlight">', '<button class="cm-st cm-del" data-act="unmark" title="Убрать выделение">') + ERASER_SVG + L('delete', 'удалить') + '</button>'
         : ''}
     </div>
     <div class="cm-pal" data-role="pal" hidden>
@@ -1056,7 +1136,7 @@
    *  otherwise the caret would jump on every letter. */
   function searchResults(q) {
     const found = recentTags().filter(t => t.name.includes(String(q || '').toLowerCase())).slice(0, 8);
-    if (!found.length) return '<span style="color:#9a9ca4;font-size:12px">nothing found — Enter creates a new one</span>';
+    if (!found.length) return L('<span style="color:#9a9ca4;font-size:12px">nothing found — Enter creates a new one</span>', '<span style="color:#9a9ca4;font-size:12px">ничего не нашлось — Enter создаст новую</span>');
     return found.map(t => `<button class="cm-chip" data-tag="${esc(t.name)}">
         <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)}</button>`).join('');
   }
@@ -1070,7 +1150,7 @@
   /** A scrollable list of every topic — like a list in Mac settings.
    *  Clicking a row saves the highlight under that topic straight away. */
   function tagList(tags, counts) {
-    if (!tags.length) return '<div class="cm-empty">no topics yet</div>';
+    if (!tags.length) return L('<div class="cm-empty">no topics yet</div>', '<div class="cm-empty">тем пока нет</div>');
     return `<div class="cm-rows">
       ${tags.map(t => `<button class="cm-row" data-tag="${esc(t.name)}">
           <i class="dot" style="background:${safeColor(t.color)}"></i>
@@ -1092,28 +1172,28 @@
       top = `
         <div class="cm-new">
           <div class="cm-row1">
-            <input type="text" data-role="tagname" placeholder="New topic name" value="${esc(name)}" autocomplete="off">
-            <button class="cm-chip go" data-act="create">Save</button>
-            <button class="cm-chip ghost" data-act="cancel">Cancel</button>
+            <input type="text" data-role="tagname" placeholder="${L('New topic name', 'Название новой темы')}" value="${esc(name)}" autocomplete="off">
+            <button class="cm-chip go" data-act="create">${L('Save', 'Сохранить')}</button>
+            <button class="cm-chip ghost" data-act="cancel">${L('Cancel', 'Отмена')}</button>
           </div>
-          ${name ? `<div class="cm-hint">tag <code data-role="slug">#${esc(slug)}</code>
-              <button data-act="editslug">change</button></div>` : ''}
+          ${name ? `<div class="cm-hint">${L('tag', 'тег')} <code data-role="slug">#${esc(slug)}</code>
+              <button data-act="editslug">${L('change', 'изменить')}</button></div>` : ''}
         </div>`;
     } else if (barMode === 'search') {
       const q = (draftTag && draftTag.q) || '';
       top = `
         <div class="cm-new">
           <div class="cm-row1">
-            <input type="text" data-role="find" placeholder="Topic…" value="${esc(q)}" autocomplete="off">
-            <button class="cm-chip ghost" data-act="less">close</button>
+            <input type="text" data-role="find" placeholder="${L('Topic', 'Тема')}…" value="${esc(q)}" autocomplete="off">
+            <button class="cm-chip ghost" data-act="less">${L('close', 'закрыть')}</button>
           </div>
           <div class="cm-chips" data-role="results">${searchResults(q)}</div>
         </div>`;
     } else if (barMode === 'all') {
       top = `<div class="cm-all">
           <div class="cm-row1">
-            <input type="text" data-role="find" placeholder="Find a topic…" autocomplete="off">
-            <button class="cm-chip ghost" data-act="less">close</button>
+            <input type="text" data-role="find" placeholder="${L('Find a topic', 'Найти тему')}…" autocomplete="off">
+            <button class="cm-chip ghost" data-act="less">${L('close', 'закрыть')}</button>
           </div>
           <div data-role="results">${tagList(tags, counts)}</div>
         </div>`;
@@ -1121,11 +1201,11 @@
       // First row — the big yellow "Highlight" button.
       // Second — the two most recent topics and an ellipsis pushed right.
       top = `
-        <button class="cm-chip mark" data-act="plain" title="Just highlight, no topic">
-          ${MARKER_SVG}Highlight</button>
+        <button class="cm-chip mark" data-act="plain" title="${L('Just highlight, no topic', 'Просто выделить, без темы')}">
+          ${MARKER_SVG}${L('Highlight', 'Выделить')}</button>
         ${tags.length ? `<div class="cm-chips row2">
           ${tags.slice(0, 2).map(t => tagChip(t, counts)).join('')}
-          ${tags.length > 2 ? '<button class="cm-chip ghost dots" data-act="all" title="All topics">⋯</button>' : ''}
+          ${tags.length > 2 ? L('<button class="cm-chip ghost dots" data-act="all" title="All topics">⋯</button>', '<button class="cm-chip ghost dots" data-act="all" title="Все темы">⋯</button>') : ''}
         </div>` : ''}`;
     }
 
@@ -1179,7 +1259,7 @@
 
   function createAndApply() {
     const name = ((draftTag && draftTag.name) || '').trim();
-    if (!name) return toast('Type a topic name');
+    if (!name) return toast(L('Type a topic name', 'Впиши название темы'));
     const color = (pending && pending.color) || nextColor();
     const t = ensureTag(name, color);
     if (t) t.slug = draftTag.slug || translit(t.name);
@@ -1226,7 +1306,7 @@
       }
       case 'editslug': {
         draftTag = Object.assign({ name: '' }, draftTag);
-        const v = prompt('Topic tag — this is how Claude finds it', draftTag.slug || '');
+        const v = prompt(L('Topic tag — this is how Claude finds it', 'Тег темы — по нему Claude её находит'), draftTag.slug || '');
         if (v && v.trim()) draftTag.slug = slugify(v);
         return renderBar();
       }
@@ -1304,10 +1384,10 @@
     saveDB(); closeBar(); clearSelection(); repaint(); renderPanel();
 
     const parts = [];
-    if (removed) parts.push(`removed whole: ${removed}`);
-    if (trimmed) parts.push(`trimmed: ${trimmed}`);
-    if (split) parts.push(`split in two: ${split}`);
-    toast(parts.join(', ') || 'Nothing changed');
+    if (removed) parts.push(`${L('removed whole', 'убрано целиком')}: ${removed}`);
+    if (trimmed) parts.push(`${L('trimmed', 'обрезано')}: ${trimmed}`);
+    if (split) parts.push(`${L('split in two', 'разрезано надвое')}: ${split}`);
+    toast(parts.join(', ') || L('Nothing changed', 'Ничего не изменилось'));
   }
 
   function applyTag(tagName) {
@@ -1330,17 +1410,18 @@
       // The reading order of highlights is built from this later.
       pos: pending.pos,
       idx: pending.idx,
+      page: pdfPageOf(pending.range),
       createdAt: new Date().toISOString(),
     };
     DB.highlights.push(h);
     const dropped = prune();
     saveDB();
-    if (dropped) toast(`Buffer is full — old ones evicted (already in the library): ${dropped}`);
+    if (dropped) toast(`${L('Buffer is full — old ones evicted (already in the library', 'Буфер полон — вытеснено старых (уже в библиотеке')}): ${dropped}`);
     if (tag) touchTag(tag.name);
     ensureColorStyles();
     closeBar(); clearSelection();
     repaint(); renderPanel();
-    if (!dropped) toast(tag ? '✓ ' + tag.name : '✓ saved');
+    if (!dropped) toast(tag ? '✓ ' + tag.name : L('✓ saved', '✓ сохранено'));
   }
 
   document.addEventListener('selectionchange', debounce(() => {
@@ -1410,10 +1491,10 @@
               style="${t.name === h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">
               <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)}</button>`).join('')}
           <button class="cm-chip ghost" data-act="new">＋</button>
-          <button class="cm-chip ghost" data-tag="" style="${!h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">no topic</button>
+          <button class="cm-chip ghost" data-tag="" style="${!h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">${L('no topic', 'без темы')}</button>
         </div>
         <div class="cm-styles" style="border:0;margin:0 0 9px;padding:0">
-          <button class="cm-st cm-swatch" data-act="palette" title="Highlight color">
+          <button class="cm-st cm-swatch" data-act="palette" title="${L('Highlight color', 'Цвет выделения')}">
             <span style="background:${safeColor(h.color)}"></span></button>
           <span class="cm-sep"></span>
           ${FORMATS.map(f => `<button class="cm-st ${(h.fmt || []).includes(f.id) ? 'on' : ''}" data-fmt="${f.id}" title="${f.label}">${f.html}</button>`).join('')}
@@ -1421,13 +1502,13 @@
         <div class="cm-pal" data-role="pal" hidden style="margin-bottom:9px">
           ${PALETTE.map(c => `<i data-c="${c}" style="background:${c}" class="${c === h.color ? 'on' : ''}"></i>`).join('')}
         </div>
-        <textarea placeholder="Note: why this, what to do with it">${esc(h.note || '')}</textarea>
+        <textarea placeholder="${L('Note: why this, what to do with it', 'Заметка: зачем это, что с этим делать')}">${esc(h.note || '')}</textarea>
         <div class="row">
-          <button class="cm-chip" data-act="save">Save</button>
-          <button class="cm-chip" data-act="copy">Copy</button>
-          <button class="cm-chip" data-act="src">To the source ↗</button>
+          <button class="cm-chip" data-act="save">${L('Save', 'Сохранить')}</button>
+          <button class="cm-chip" data-act="copy">${L('Copy', 'Копировать')}</button>
+          <button class="cm-chip" data-act="src">${L('To the source', 'К источнику')} ↗</button>
           <span class="grow"></span>
-          <button class="cm-chip danger" data-act="del">Remove highlight</button>
+          <button class="cm-chip danger" data-act="del">${L('Remove highlight', 'Убрать выделение')}</button>
         </div>
       </div>`;
 
@@ -1475,7 +1556,7 @@
       }
       switch (b.dataset.act) {
         case 'new': {
-          const name = prompt('New topic name');
+          const name = prompt(L('New topic name', 'Название новой темы'));
           if (name && name.trim()) {
             const t = ensureTag(name.trim());
             h.note = ta.value;
@@ -1487,7 +1568,7 @@
         }
         case 'save': return saveCard();
         case 'copy':
-          navigator.clipboard.writeText(asMarkdown([h])).then(() => toast('Copied'), () => toast("Couldn't copy"));
+          navigator.clipboard.writeText(asMarkdown([h])).then(() => toast(L('Copied', 'Скопировано')), () => toast(L("Couldn't copy", 'Не вышло скопировать')));
           return;
         case 'src':
           window.open(fragmentUrl(h), '_blank', 'noopener');
@@ -1496,14 +1577,14 @@
           bury(id);
           DB.highlights = DB.highlights.filter(x => x.id !== id);
           saveDB(); closeCard(); repaint(); renderPanel();
-          return toast('Highlight removed');
+          return toast(L('Highlight removed', 'Выделение убрано'));
       }
     });
 
     function saveCard() {
       h.note = ta.value;
       saveDB(); closeCard(); repaint(); renderPanel();
-      toast('Saved');
+      toast(L('Saved', 'Сохранено'));
     }
 
     ta.focus();
@@ -1557,7 +1638,7 @@
   function panelListHtml(list, key) {
     const groups = new Map();
     for (const h of list) {
-      const g = h.conv === key ? '📍 this page' : (h.title || h.conv);
+      const g = h.conv === key ? L('📍 this page', '📍 эта страница') : (h.title || h.conv);
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(h);
     }
@@ -1570,14 +1651,15 @@
                 <div class="m">
                   ${h.tag ? `<span style="color:${safeColor(h.color)}">#${esc(h.tag)}</span>` : ''}
                   <span>${esc(fmtDate(h.createdAt))}</span>
-                  ${h.conv === key ? `<button data-goto="${esc(h.id)}">to the spot</button>` : ''}
-                  <a href="${esc(fragmentUrl(h))}" target="_blank" rel="noopener" title="Opens the source and scrolls exactly to this spot">source ↗</a>
-                  <button data-edit="${esc(h.id)}">note</button>
-                  <button data-copy="${esc(h.id)}">copy</button>
-                  <button data-del="${esc(h.id)}">remove</button>
+                  ${pageOf(h) ? `<span>${esc(pageLabel(h))}</span>` : ''}
+                  ${h.conv === key ? `<button data-goto="${esc(h.id)}">${L('to the spot', 'к месту')}</button>` : ''}
+                  <a href="${esc(fragmentUrl(h))}" target="_blank" rel="noopener" title="${L('Opens the source and scrolls exactly to this spot">source', 'Откроет источник и прокрутит ровно к этому месту">источник')} ↗</a>
+                  <button data-edit="${esc(h.id)}">${L('note', 'заметка')}</button>
+                  <button data-copy="${esc(h.id)}">${L('copy', 'копия')}</button>
+                  <button data-del="${esc(h.id)}">${L('remove', 'убрать')}</button>
                 </div>
               </div>`).join('')}
-          `).join('') || '<div style="color:#6e7078;padding:22px 4px">Nothing here yet. Select text on any page and the marker shows up.</div>';
+          `).join('') || L('<div style="color:#6e7078;padding:22px 4px">Nothing here yet. Select text on any page and the marker shows up.</div>', '<div style="color:#6e7078;padding:22px 4px">Пока пусто. Выдели текст на любой странице — появится маркер.</div>');
   }
 
   /* Search refreshes only the list: rebuilding the whole panel would kill focus
@@ -1588,7 +1670,7 @@
     const list = visible();
     listEl.innerHTML = panelListHtml(list, pageKey());
     const h2 = panelHost.querySelector('.cm-panel header h2');
-    if (h2) h2.textContent = `Highlights · ${list.length}`;
+    if (h2) h2.textContent = `${L('Highlights', 'Выдержки')} · ${list.length}`;
   }
 
   function renderPanel() {
@@ -1602,7 +1684,7 @@
     // while someone is typing in the search box we skip the full rebuild —
     // it would recreate the input and throw focus and the caret away
     const qEl = panelHost.querySelector('[data-role=q]');
-    if (qEl && document.activeElement === qEl) return refreshPanelList();
+    if (qEl && shadow.activeElement === qEl) return refreshPanelList();
 
     const list = visible();
     const key = pageKey();
@@ -1612,62 +1694,63 @@
     panelHost.innerHTML = `
       <aside class="cm-panel">
         <header>
-          <h2>Highlights · ${list.length}</h2>
+          <h2>${L('Highlights', 'Выдержки')} · ${list.length}</h2>
           <button class="cm-x" data-act="close">✕</button>
         </header>
         <div class="cm-tools">
-          <input type="text" placeholder="Search text, notes, pages" value="${esc(panel.q)}" data-role="q">
+          <input type="text" placeholder="${L('Search text, notes, pages', 'Поиск по тексту, заметкам, страницам')}" value="${esc(panel.q)}" data-role="q">
           <div class="cm-filters">
-            <button class="cm-f ${panel.scope === 'all' ? 'on' : ''}" data-scope="all">Everywhere</button>
-            <button class="cm-f ${panel.scope === 'page' ? 'on' : ''}" data-scope="page">This page</button>
-            <button class="cm-f ${panelTags().size ? '' : 'on'}" data-act="allTags">All topics</button>
+            <button class="cm-f ${panel.scope === 'all' ? 'on' : ''}" data-scope="all">${L('Everywhere', 'Везде')}</button>
+            <button class="cm-f ${panel.scope === 'page' ? 'on' : ''}" data-scope="page">${L('This page', 'Эта страница')}</button>
+            <button class="cm-f ${panelTags().size ? '' : 'on'}" data-act="allTags">${L('All topics', 'Все темы')}</button>
           </div>
           <div class="cm-filters">
             <button class="cm-f ${panelTags().has('') ? 'on' : ''}" data-tag="">
-              <i class="dot" style="background:${NO_TAG_COLOR}"></i>Highlight
+              <i class="dot" style="background:${NO_TAG_COLOR}"></i>${L('Highlight', 'Выделить')}
               <span class="cm-box ${panel.pinned.has('') ? 'pin' : ''}" data-pin="">✓</span></button>
             ${recentTags().slice(0, 5).map(t => `<button class="cm-f ${panelTags().has(t.name) ? 'on' : ''}" data-tag="${esc(t.name)}">
                 <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)} ${counts.get(t.name) || 0}
-                ${t.doc ? `<span class="docmark" title="A document is kept for this topic">${DOC_SVG}</span>` : ''}
+                ${t.doc ? `<span class="docmark" title="${L('A document is kept for this topic', 'По теме ведётся документ')}">${DOC_SVG}</span>` : ''}
                 <span class="cm-box ${panel.pinned.has(t.name) ? 'pin' : ''}" data-pin="${esc(t.name)}">✓</span></button>`).join('')}
-            ${recentTags().length ? `<button class="cm-f" data-act="menu" title="All topics and documents" style="font-size:15px;letter-spacing:1px">⋯</button>` : ''}
+            ${recentTags().length ? `<button class="cm-f" data-act="menu" title="${L('All topics and documents', 'Все темы и документы')}" style="font-size:15px;letter-spacing:1px">⋯</button>` : ''}
           </div>
           ${panel.menu ? `<div class="cm-rows">
             ${recentTags().map(t => panel.kill === t.name ? `
-              <div class="cm-row kill" title="Delete topic “${esc(t.name)}”">
+              <div class="cm-row kill" title="${L('Delete topic “', 'Удалить тему «')}${esc(t.name)}${L('”', '»')}">
                 <span class="nm">«${esc(t.name)}»</span>
-                <button class="cm-mini" data-killtag="${esc(t.name)}">remove topic</button>
-                ${counts.get(t.name) ? `<button class="cm-mini danger" data-killall="${esc(t.name)}">and its ${counts.get(t.name)}</button>` : ''}
+                <button class="cm-mini" data-killtag="${esc(t.name)}">${L('remove topic', 'убрать тему')}</button>
+                ${counts.get(t.name) ? `<button class="cm-mini danger" data-killall="${esc(t.name)}">${L('and its', 'и')} ${counts.get(t.name)}${L('', ' шт.')}</button>` : ''}
                 <button class="cm-mini ghost" data-act="killno">✕</button>
               </div>` : `
               <div class="cm-row" data-tag="${esc(t.name)}">
                 <i class="dot" style="background:${safeColor(t.color)}"></i>
                 <span class="nm">${esc(t.name)}</span><span class="ct">${counts.get(t.name) || 0}</span>
                 <button class="cm-doc ${t.doc ? 'on' : ''}" data-doc="${esc(t.name)}"
-                        title="${t.doc ? 'A document is kept for this topic — turn it off' : 'Keep a document for this topic'}">${DOC_SVG}</button>
-                <button class="cm-trash" data-trash="${esc(t.name)}" title="Delete topic">${TRASH_SVG}</button>
+                        title="${t.doc ? L('A document is kept for this topic — turn it off', 'Документ по теме ведётся — выключить') : L('Keep a document for this topic', 'Вести документ по этой теме')}">${DOC_SVG}</button>
+                <button class="cm-trash" data-trash="${esc(t.name)}" title="${L('Delete topic', 'Удалить тему')}">${TRASH_SVG}</button>
                 <span class="cm-box ${panel.pinned.has(t.name) ? 'pin' : ''}" data-pin="${esc(t.name)}">✓</span>
               </div>`).join('')}
           </div>
-          <div class="cm-hint">${DOC_SVG} — a live .docx in the “06 Documents” folder &nbsp;·&nbsp; ${TRASH_SVG} — delete topic</div>` : ''}
+          <div class="cm-hint">${DOC_SVG} — ${L('a live .docx in the “06 Documents” folder', 'живой .docx в папке «06 Документы»')} &nbsp;·&nbsp; ${TRASH_SVG} — ${L('delete topic', 'удалить тему')}</div>` : ''}
         </div>
         <div class="cm-list">${panelListHtml(list, key)}</div>
-        ${pendingExport > 0 ? `<button class="cm-note-line as-btn" data-act="dl-json">${pendingExport} haven't left yet — export now</button>` : ''}
-        ${!SHARED ? `<div class="cm-note-line">The script manager gives no shared storage — the database is separate for each site. Export more often.</div>` : ''}
+        ${pendingExport > 0 ? `<button class="cm-note-line as-btn" data-act="dl-json">${pendingExport} ${L('haven\'t left yet — export now', 'шт. ещё не уехало — выгрузить сейчас')}</button>` : ''}
+        ${!SHARED ? `<div class="cm-note-line">${L('The script manager gives no shared storage — the database is separate for each site. Export more often', 'Менеджер скриптов не даёт общее хранилище — база отдельная для каждого сайта. Выгружай почаще')}.</div>` : ''}
         <div class="cm-actions">
-          <button class="primary" data-act="dl-json">Export to library</button>
-          <button data-act="paste">Into the input ${list.length ? '· ' + list.length : ''}</button>
-          <button data-act="md">Copy MD</button>
-          <button data-act="dl-md">Download .md</button>
-          <button data-act="import">Import</button>
-          <button data-act="limit">Buffer ${total}/${SET.limit || 10000}</button>
-          <button data-act="fab">${SET.showFab ? 'Hide the button' : 'Show the button'}</button>
+          <button class="primary" data-act="dl-json">${L('Export to library', 'Выгрузить в библиотеку')}</button>
+          <button data-act="paste">${L('Into the input', 'В поле ввода')} ${list.length ? '· ' + list.length : ''}</button>
+          <button data-act="md">${L('Copy', 'Копировать')} MD</button>
+          <button data-act="dl-md">${L('Download', 'Скачать')} .md</button>
+          <button data-act="import">${L('Import', 'Импорт')}</button>
+          <button data-act="limit">${L('Buffer', 'Буфер')} ${total}/${SET.limit || 10000}</button>
+          <button data-act="lang">${L('Русский', 'English')}</button>
+          <button data-act="fab">${SET.showFab ? L('Hide the button', 'Скрыть кнопку') : L('Show the button', 'Показать кнопку')}</button>
         </div>
       </aside>`;
 
     const el = panelHost.querySelector('.cm-panel');
     const q = el.querySelector('[data-role=q]');
-    q.addEventListener('input', debounce(ev => { panel.q = ev.target.value; refreshPanelList(); }, 150));
+    q.addEventListener('input', debounce(() => { panel.q = q.value; refreshPanelList(); }, 150));
     q.addEventListener('keydown', ev => ev.stopPropagation());
 
     el.addEventListener('click', ev => {
@@ -1693,7 +1776,7 @@
         panel.kill = null;
         removeTag(name, false);
         renderPanel();
-        return toast(n ? `Topic “${name}” deleted, ${n} left with no topic` : `Topic “${name}” deleted`);
+        return toast(n ? `${L('Topic “', 'Тема «')}${name}${L('” deleted', '» удалена')}, ${n} ${L('left with no topic', 'шт. без темы')}` : `${L('Topic “', 'Тема «')}${name}${L('” deleted', '» удалена')}`);
       }
       const killAll = ev.target.closest('[data-killall]');
       if (killAll) {
@@ -1703,7 +1786,7 @@
         panel.kill = null;
         removeTag(name, true);
         renderPanel();
-        return toast(`Topic “${name}” and ${n} highlights deleted`);
+        return toast(`${L('Topic “', 'Тема «')}${name}${L('” and', '» и')} ${n} ${L('highlights deleted', 'выдержек удалены')}`);
       }
       const docBtn = ev.target.closest('[data-doc]');
       if (docBtn) {
@@ -1711,8 +1794,8 @@
         const name = docBtn.dataset.doc;
         const on = toggleTagDoc(name);
         renderPanel();
-        return toast(on ? `The document for “${name}” will be built on the next export`
-                        : `The document for “${name}” is no longer kept`);
+        return toast(on ? `${L('The document for “', 'Документ по теме «')}${name}${L('” will be built on the next export', '» соберётся при следующей выгрузке')}`
+                        : `${L('The document for “', 'Документ по теме «')}${name}${L('” is no longer kept', '» больше не ведётся')}`);
       }
       const b = ev.target.closest('button') || ev.target.closest('.cm-row');
       if (!b) return;
@@ -1731,39 +1814,43 @@
       }
       if (b.dataset.copy) {
         const h = DB.highlights.find(x => x.id === b.dataset.copy);
-        return navigator.clipboard.writeText(asMarkdown([h])).then(() => toast('Copied'), () => {});
+        return navigator.clipboard.writeText(asMarkdown([h])).then(() => toast(L('Copied', 'Скопировано')), () => {});
       }
       if (b.dataset.del) {
         bury(b.dataset.del);
         DB.highlights = DB.highlights.filter(x => x.id !== b.dataset.del);
         saveDB(); repaint(); renderPanel();
-        return toast('Removed');
+        return toast(L('Removed', 'Убрано'));
       }
       switch (b.dataset.act) {
         case 'close': return togglePanel(false);
         case 'allTags': panel.current = null; panel.pinned.clear(); panel.menu = false; return renderPanel();
         case 'menu': panel.menu = !panel.menu; panel.kill = null; return renderPanel();
         case 'killno': panel.kill = null; return renderPanel();
-        case 'md': return navigator.clipboard.writeText(asMarkdown(visible())).then(() => toast('Markdown is in the clipboard'), () => {});
+        case 'md': return navigator.clipboard.writeText(asMarkdown(visible())).then(() => toast(L('Markdown is in the clipboard', 'Markdown в буфере')), () => {});
         case 'dl-md': return download('highlights.md', asMarkdown(visible()), 'text/markdown');
         case 'dl-json': {
           exportLibrary();
-          return toast('Exported — the file finds its own way to the library');
+          return toast(L('Exported — the file finds its own way to the library', 'Выгружено — файл сам уедет в библиотеку'));
         }
         case 'paste': {
           const list = visible();
-          if (!list.length) return toast('Nothing to paste');
+          if (!list.length) return toast(L('Nothing to paste', 'Нечего вставлять'));
           const md = asMarkdown(list);
-          if (md.length > 60000) return toast('Too much — narrow the filter');
+          if (md.length > 60000) return toast(L('Too much — narrow the filter', 'Слишком много — сузь фильтр'));
           return insertIntoComposer(md, list.length);
         }
         case 'limit': {
-          const v = prompt('How many highlights should the browser keep?\n\nOld ones over the limit get evicted, but only those already sent to the library.', String(SET.limit || 10000));
+          const v = prompt(L('How many highlights should the browser keep?\n\nOld ones over the limit get evicted, but only those already sent to the library.', 'Сколько выдержек держать в браузере?\n\nСтарые сверх лимита вытесняются, но только те, что уже уехали в библиотеку.'), String(SET.limit || 10000));
           const n = parseInt(v, 10);
           if (n >= 100) { SET.limit = n; saveSet(); prune(); saveDB(); repaint(); renderPanel(); }
           return;
         }
         case 'import': return importJson();
+        case 'lang':
+          LANG = SET.lang = LANG === 'ru' ? 'en' : 'ru';
+          saveSet(); applyLang();
+          return renderPanel();
         case 'fab': SET.showFab = !SET.showFab; saveSet(); return renderPanel();
       }
     });
@@ -1772,7 +1859,7 @@
   function goTo(id) {
     repaint();
     const p = painted.find(x => x.id === id);
-    if (!p) return toast("Couldn't find this spot — the page may not have loaded yet");
+    if (!p) return toast(L("Couldn't find this spot — the page may not have loaded yet", 'Не нашёл это место — возможно, страница ещё не прогрузилась'));
     const rect = p.range.getBoundingClientRect();
     window.scrollBy({ top: rect.top - window.innerHeight / 3, behavior: 'smooth' });
     if (HAS_API) {
@@ -1808,10 +1895,10 @@
       out += `\n## ${f.title}\n${f.url ? `[${f.url}](${f.url})\n` : ''}\n`;
       for (const h of items.slice().reverse()) {
         out += `> ${styledText(h).replace(/\n/g, '\n> ')}\n\n`;
-        out += `${h.tag ? '`#' + (h.slug || h.tag) + '`' : '`no topic`'} · ${fmtDate(h.createdAt)}\n`;
-        if (h.note) out += `\n**Note:** ${h.note}\n`;
+        out += `${h.tag ? '`#' + (h.slug || h.tag) + '`' : L('`no topic`', '`без темы`')} · ${fmtDate(h.createdAt)}${pageOf(h) ? ' · ' + pageLabel(h) : ''}\n`;
+        if (h.note) out += `\n**${L('Note', 'Заметка')}:** ${h.note}\n`;
         const fu = fragmentUrl(h);
-        if (fu) out += `\n[to the spot in the source](${fu})\n`;
+        if (fu) out += `\n[${L('to the spot in the source', 'к месту в источнике')}](${fu})\n`;
         out += '\n---\n\n';
       }
     }
@@ -1841,7 +1928,7 @@
   function insertIntoComposer(text, count) {
     const box = findComposer();
     if (!box) {
-      navigator.clipboard.writeText(text).then(() => toast('No input field — the selection is in the clipboard'), () => {});
+      navigator.clipboard.writeText(text).then(() => toast(L('No input field — the selection is in the clipboard', 'Поля ввода нет — подборка в буфере обмена')), () => {});
       return;
     }
     box.focus();
@@ -1850,7 +1937,7 @@
       const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
       setter.call(box, box.value + (box.value ? '\n\n' : '') + text);
       box.dispatchEvent(new Event('input', { bubbles: true }));
-      toast(`Highlights pasted: ${count}`);
+      toast(`${L('Highlights pasted', 'Вставлено выдержек')}: ${count}`);
       return;
     }
 
@@ -1878,10 +1965,10 @@
     }
 
     if ((box.textContent || '') === before) {
-      navigator.clipboard.writeText(text).then(() => toast('The editor refused the paste — the selection is in the clipboard'), () => {});
+      navigator.clipboard.writeText(text).then(() => toast(L('The editor refused the paste — the selection is in the clipboard', 'Редактор не принял вставку — подборка в буфере обмена')), () => {});
       return;
     }
-    toast(`Highlights pasted: ${count}`);
+    toast(`${L('Highlights pasted', 'Вставлено выдержек')}: ${count}`);
   }
 
   const unexported = () => DB.highlights.filter(h => !h.exp).length;
@@ -1914,14 +2001,14 @@
     SET = Object.assign(SET, store.read(K.settings, {}));   // fresh timestamp from the other tabs
     if (Date.now() - (SET.lastAutoExport || 0) < AUTO_EXPORT_MS - 15000) return;
     exportLibrary();
-    toast('Auto-export to the library');
+    toast(L('Auto-export to the library', 'Автовыгрузка в библиотеку'));
   }
 
   function download(name, content, type) {
     const url = URL.createObjectURL(new Blob([content], { type }));
     const a = document.createElement('a');
     a.href = url; a.download = name;
-    document.body.appendChild(a); a.click(); a.remove();
+    a.click();               // never attached: the page could fetch the file by this link
     setTimeout(() => URL.revokeObjectURL(url), 3000);
   }
 
@@ -1942,8 +2029,8 @@
             if (h && h.id && !have.has(h.id)) { DB.highlights.push(h); added++; }
           }
           saveDB(); ensureColorStyles(); repaint(); renderPanel();
-          toast(`Added: ${added}`);
-        } catch { toast("Couldn't parse the file"); }
+          toast(`${L('Added', 'Добавлено')}: ${added}`);
+        } catch { toast(L("Couldn't parse the file", 'Файл не разобрался')); }
       };
       r.readAsText(f);
     };
@@ -2038,7 +2125,6 @@
         const d = JSON.parse(rawDb);
         if (d && Array.isArray(d.highlights)) DB = d;
       }
-      try { localStorage.setItem(K.tags, rawTags || ''); localStorage.setItem(K.db, rawDb || ''); } catch {}
       ensureColorStyles();
       repaint();
       renderPanel();
@@ -2071,16 +2157,25 @@
    * START
    * ================================================================== */
 
-  function boot() {
+  async function boot() {
     if (!document.body) return setTimeout(boot, 300);
+    if (document.getElementById('cm-root')) {
+      return console.warn('[ChatMarker] another copy is already running on this page. Keep one of them in the script manager.');
+    }
 
+    try { await loadAll(); }
+    catch (e) { return console.error('[ChatMarker] could not read the storage, not starting so nothing gets overwritten:', e); }
+
+    const fresh = !DB;
     DB = DB || { highlights: [] };
     TAGS = TAGS || { list: [] };
     if (!Array.isArray(DB.highlights)) DB = { highlights: [] };
     if (!Array.isArray(TAGS.list)) TAGS = { list: [] };
 
-    const migrated = migrate();
+    const migrated = migrate(fresh);
     upgradeFormats();
+    if (rescued) { saveDB(); saveTags(); }      // before the wipe below, never after
+    wipePageCopies();
 
     mount();
     panel.open = !!SET.panelOpen;
@@ -2090,19 +2185,9 @@
     watchShared();
     setInterval(autoExportTick, 60 * 1000);
 
-    if (migrated) toast(`Migrated from the old database: ${DB.highlights.length}`);
-    if (!HAS_API) console.warn('[ChatMarker] no CSS Custom Highlight API — needs Chrome 105+ or Safari 17.2+');
-    console.log('[ChatMarker] 1.2.0 ·', SHARED ? 'one shared database for all sites' : 'a separate database per site');
-
-    // Safari: GM storage is async only, so we pull the database up afterwards
-    if (GM_ASYNC && !DB.highlights.length) {
-      store.pullAsync(K.db).then(d => {
-        if (d && Array.isArray(d.highlights) && d.highlights.length) {
-          DB = d;
-          store.pullAsync(K.tags).then(t => { if (t) TAGS = t; ensureColorStyles(); repaint(); renderPanel(); });
-        }
-      });
-    }
+    if (migrated) toast(`${L('Migrated from the old database', 'Перенесено из старой базы')}: ${DB.highlights.length}`);
+    if (!HAS_API) console.warn('[ChatMarker] no CSS Custom Highlight API: needs Chrome 105+ or Safari 17.2+');
+    console.log('[ChatMarker] 2.0.0 ·', SHARED ? 'one shared database for all sites' : 'a separate database per site');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

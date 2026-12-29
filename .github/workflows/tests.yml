@@ -1,0 +1,31 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest playwright "mcp[cli]>=1.2,<2" openpyxl python-docx
+      - run: playwright install --with-deps chromium
+      - run: for f in install.sh ru/install.sh scripts/uninstall.sh; do bash -n "$f"; done
+      - run: python3 tools/build.py --check
+      - run: pytest -q tests
+  mac-install:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install from this folder, in Russian, then check
+        run: |
+          /bin/bash ru/install.sh
+          test -d "$HOME/AI Highlights/01 Темы"
+          ~/.chatmarker/venv/bin/python ~/.chatmarker/library.py --check
+          /bin/bash ~/.chatmarker/uninstall.sh
+          test ! -d ~/.chatmarker
