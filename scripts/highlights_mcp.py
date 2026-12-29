@@ -1,28 +1,16 @@
 #!/usr/bin/env python3
 """
-highlights_mcp — MCP server on top of Chat Marker highlights.
+highlights_mcp: a local MCP server on top of Chat Marker highlights.
 
-Lets Claude search everything you marked up with the marker in the browser: by
-topic, by source, by date, by words. And pull together collections that
-summaries grow out of.
+Lets an AI app search everything you marked up in the browser: by topic, source,
+date, color or words, and pull together collections that summaries grow out of.
+Works with Claude Desktop and any other app that can start a local MCP server.
+Everything stays on this computer: the app starts this file and talks to it directly.
 
-Before every request the server picks up fresh exports from ~/Downloads on its
-own and rebuilds the library in Google Drive if anything changed.
+Before every request, and every ten minutes in between, the server picks up fresh
+exports from ~/Downloads and rebuilds the library if anything changed.
 
-Installed by install.sh. By hand — only if something broke:
-
-    python3 -m venv ~/.chatmarker/venv
-    ~/.chatmarker/venv/bin/pip install "mcp[cli]" openpyxl
-
-Claude Desktop config (~/Library/Application Support/Claude/claude_desktop_config.json):
-    {
-      "mcpServers": {
-        "highlights": {
-          "command": "/Users/<you>/.chatmarker/venv/bin/python",
-          "args": ["/Users/<you>/.chatmarker/highlights_mcp.py"]
-        }
-      }
-    }
+Installed by install.sh. The settings for other apps are in ~/.chatmarker/mcp.json.
 """
 
 from __future__ import annotations
@@ -31,6 +19,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -38,37 +27,26 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import library  # noqa: E402  (lives next to this file)
+
 mcp = FastMCP("highlights")
 
 NO_TAG = "no topic"
-TAG_RE = re.compile(r"#([^\W\d_][\w-]{1,39})", re.UNICODE)
+_tags = library.tags_of
+fragment_url = library.fragment_url
+# names of the button and the folder as the user sees them in their language
+EXPORT_BUTTON = library.L("Export to library", "Выгрузить в библиотеку")
 
 
 # ------------------------------------------------------------------ sources
-
-def _drive_roots() -> list[Path]:
-    home = Path.home()
-    out: list[Path] = []
-    cloud = home / "Library" / "CloudStorage"
-    if cloud.is_dir():
-        for d in sorted(cloud.glob("GoogleDrive-*")):
-            for inner in ("My Drive",):
-                if (d / inner).is_dir():
-                    out.append(d / inner / "AI Highlights")
-    for legacy in (home / "Google Drive" / "My Drive", home / "Google Drive"):
-        if legacy.is_dir():
-            out.append(legacy / "AI Highlights")
-    return out
-
 
 def _sources() -> list[Path]:
     """Every place highlights can live. Overridden by HIGHLIGHTS_PATH."""
     env = os.environ.get("HIGHLIGHTS_PATH", "").strip()
     if env:
         return [Path(p).expanduser() for p in env.split(":") if p.strip()]
-    out = [r / "00 Inbox" for r in _drive_roots()]
-    out.append(Path.home() / "Downloads")
-    return out
+    return [library.find_root() / library.FOLDERS["inbox"], Path.home() / "Downloads"]
 
 
 DEFAULT_PATH = ", ".join(str(p) for p in _sources())
@@ -79,7 +57,7 @@ def _files() -> list[Path]:
     for p in _sources():
         try:
             if p.is_dir():
-                for pat in ("highlights*.json", "desktop*.json"):
+                for pat in ("highlights*.json", "выдержки*.json", "desktop*.json"):
                     found += list(p.glob(pat))
             elif p.exists() and p.suffix == ".json":
                 found.append(p)
@@ -90,7 +68,7 @@ def _files() -> list[Path]:
     def mtime(f: Path) -> float:
         try:
             return f.stat().st_mtime
-        except OSError:      # file was taken away while we looked — no reason to crash
+        except OSError:      # file was taken away while we looked, no reason to crash
             return 0.0
 
     return sorted((f for f in uniq.values() if mtime(f)), key=mtime, reverse=True)
@@ -156,7 +134,7 @@ def _doc_topics() -> set[str]:
 
 # --------------------------------------------------------------- auto-build
 
-_LAST_SYNC = {"at": 0.0}
+_LAST_SYNC: dict[str, Any] = {"at": -1e9, "error": ""}
 _COOLDOWN = 3.0
 
 
@@ -166,70 +144,28 @@ def _sync(force: bool = False) -> dict | None:
         return None
     _LAST_SYNC["at"] = now
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import library  # import deferred on purpose
         return library.run(do_ingest=True, force=force, quiet=True)
-    except SystemExit:
-        return None   # Google Drive isn't ready yet
-    except Exception:
-        return None   # the build isn't critical, search works anyway
+    except Exception as e:          # the build isn't critical, search works anyway
+        _LAST_SYNC["error"] = f"{type(e).__name__}: {e}"
+        library.log(f"build failed: {_LAST_SYNC['error']}")
+        return None
+
+
+# While the AI app is open, exports are picked up on their own. A separate launchd
+# helper used to do this, but macOS doesn't let background programs into Downloads
+# and cloud folders, so on most machines it silently never worked. This process is
+# started by the app and has the app's access.
+AUTO_SYNC_EVERY = 10 * 60
+
+
+def _auto_sync() -> None:
+    time.sleep(20)                  # let the app start first
+    while True:
+        _sync(force=False)
+        time.sleep(AUTO_SYNC_EVERY)
 
 
 # ------------------------------------------------------------------ parsing
-
-SPA_HOSTS = re.compile(r"(^|\.)(claude\.ai|chatgpt\.com|chat\.openai\.com|gemini\.google\.com|aistudio\.google\.com)$", re.I)
-
-
-def fragment_url(h: dict) -> str:
-    """A link that opens the source and scrolls to exactly this spot.
-
-    The browser's stock text fragments: page#:~:text=chunk
-    We don't add context — the start and the end are enough, and the way
-    neighbouring blocks get merged in the index makes prefix/suffix unreliable.
-    """
-    raw = h.get("url") or ""
-    url = raw.split("#")[0]
-    if not url:
-        return ""
-    try:
-        from urllib.parse import urlparse, quote
-        parsed = urlparse(raw)
-        if parsed.scheme == "file":
-            return raw         # desktop highlight: file://…#page=N from the viewer
-        if parsed.scheme not in ("http", "https"):
-            return ""          # javascript: and the rest from untrusted exports
-        if SPA_HOSTS.search(parsed.hostname or ""):
-            return url
-    except Exception:
-        return ""
-
-    ex = re.sub(r"\s+", " ", (h.get("anchor") or {}).get("exact") or h.get("text") or "").strip()
-    if not ex:
-        return url
-
-    enc = lambda t: quote(t, safe="").replace("-", "%2D")
-    if len(ex) > 70:
-        head = re.sub(r"\s\S*$", "", ex[:40])
-        tail = re.sub(r"^\S*\s", "", ex[-40:])
-        directive = f"{enc(head)},{enc(tail)}"
-    else:
-        directive = enc(ex)
-    return f"{url}#:~:text={directive}"
-
-
-def _tags(h: dict[str, Any]) -> list[str]:
-    """Topics of a highlight. New format — the tag field, old — hashtags in the note."""
-    raw = h.get("tag")
-    if isinstance(raw, str) and raw.strip():
-        return [raw.strip().lower()]
-    slug = h.get("slug")
-    if isinstance(slug, str) and slug.strip():
-        return [slug.strip().lower()]
-    many = h.get("tags")
-    if isinstance(many, list) and many:
-        return [str(t).strip().lower() for t in many if str(t).strip()]
-    return sorted({m.group(1).lower() for m in TAG_RE.finditer(h.get("note") or "")})
-
 
 def _local(iso: str) -> str:
     """Highlight time in the local zone — createdAt is stored in UTC."""
@@ -258,12 +194,16 @@ _COLOR_WORDS = {
     "brown": "brown",
     "gray": "gray", "grey": "gray",
 }
-
-_COLOR_EN = {
-    "red": "red", "pink": "pink", "orange": "orange", "yellow": "yellow",
-    "green": "green", "teal": "teal", "blue": "blue", "purple": "purple",
-    "brown": "brown", "gray": "gray",
+# the same in Russian, by the stem: "красный", "красное", "красные"
+_COLOR_STEMS_RU = {
+    "красн": "red", "розов": "pink", "оранжев": "orange", "жёлт": "yellow", "желт": "yellow",
+    "зелён": "green", "зелен": "green", "бирюзов": "teal", "син": "blue", "голуб": "blue",
+    "фиолетов": "purple", "сиренев": "purple", "коричнев": "brown", "сер": "gray",
 }
+
+
+def _color_word(word: str) -> str:
+    return _COLOR_WORDS.get(word) or next((v for k, v in _COLOR_STEMS_RU.items() if word.startswith(k)), "")
 
 
 def _hue_name(color: str) -> str:
@@ -313,10 +253,11 @@ def _fmt(h: dict[str, Any], index: int | None = None) -> str:
     label = " ".join("#" + t for t in tags) if tags else NO_TAG
     hue = _hue_name(h.get("color") or "")
     if hue and hue != "gray":
-        label += ", " + _COLOR_EN.get(hue, hue)
+        label += ", " + hue
     when = (h.get("createdAt") or "")[:10]
     lines = [
-        f"{head}({label}, {when}) source: {h.get('title') or h.get('conv')}",
+        f"{head}({label}, {when}) source: {h.get('title') or h.get('conv')}"
+        + (f", p. {library.page_of(h)}" if library.page_of(h) else ""),
         "> " + (h.get("text", "") or "").strip().replace("\n", "\n> "),
     ]
     if h.get("note"):
@@ -363,9 +304,9 @@ def search_highlights(
         if want.startswith("#"):
             items = [h for h in items if str(h.get("color") or "").lower() == want]
         else:
-            canon = _COLOR_WORDS.get(want, "")
+            canon = _color_word(want)
             if not canon:
-                known = ", ".join(sorted({_COLOR_EN[v] for v in _COLOR_WORDS.values()}))
+                known = ", ".join(sorted(set(_COLOR_WORDS.values())))
                 return f"Didn't recognize the color \"{color}\". I know: {known} — or a hex like #ef9a9a."
             items = [h for h in items if _hue_name(h.get("color") or "") == canon]
     if untagged:
@@ -390,7 +331,7 @@ def search_highlights(
 
     if not items:
         return ("Nothing found. The highlights may not be exported from the browser yet — "
-                f"hit \"Export to library\" in the side panel. Looking in: {DEFAULT_PATH}")
+                f"hit \"{EXPORT_BUTTON}\" in the side panel. Looking in: {DEFAULT_PATH}")
 
     shown = items[: max(1, limit)]
     header = f"Found {len(items)}, showing {len(shown)}:\n"
@@ -418,7 +359,7 @@ def list_topics() -> str:
     docs = _doc_topics()
     body = "\n".join(f"{n:>3}  #{t}" + ("   📄 live document" if t in docs else "") for t, n in rows)
     return body + f"\n\nNo topic: {untagged}" + (
-        "\n📄 — a .docx is built for the topic in the \"06 Documents\" folder in Google Drive." if docs else "")
+        f"\n📄 — a .docx is built for the topic in {library.find_root() / library.FOLDERS['docs']}." if docs else "")
 
 
 @mcp.tool()
@@ -448,12 +389,13 @@ def list_sources() -> str:
 
 @mcp.tool()
 def refresh_library() -> str:
-    """Force-pull the fresh exports out of Downloads and rebuild the library
-    in Google Drive: topics, sources, index, spreadsheet and dashboard."""
+    """Force-pull the fresh exports out of Downloads and rebuild the library:
+    topics, sources, index, spreadsheet and dashboard."""
     r = _sync(force=True)
     if r is None:
-        return ("Couldn't rebuild. Most likely Google Drive isn't ready yet — "
-                "check that the app is running and the \"AI Highlights\" folder shows up in Finder.")
+        return (f"Couldn't rebuild the library in {library.find_root()}: {_LAST_SYNC['error'] or 'unknown error'}. "
+                "If this is a permission error, allow access to the folder in "
+                "System Settings → Privacy & Security → Files and Folders.")
     parts = []
     if r["moved"]:
         parts.append(f"exports taken in: {r['moved']}")
@@ -509,6 +451,8 @@ def get_topic_map(topic: str = "", limit: int = 60) -> str:
             pass
         pos = h.get("pos")
         where = f", {int(pos * 100)}% into the document" if isinstance(pos, (int, float)) else ""
+        if library.page_of(h):
+            where = f", p. {library.page_of(h)}"
         lines.append(f"[{i}] {when} · {h.get('title') or ''}{where}")
         lines.append("    " + (h.get("text") or "").strip().replace("\n", " ")[:400])
         if h.get("note"):
@@ -606,5 +550,10 @@ def build_digest(topic: str, limit: int = 40) -> str:
     return "\n".join(out)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    threading.Thread(target=_auto_sync, name="chatmarker-autosync", daemon=True).start()
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

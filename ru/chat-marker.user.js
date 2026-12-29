@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chat Marker — маркер и заметки на любой странице
 // @namespace    aziz.chatmarker
-// @version      1.2.1
+// @version      2.0.0
 // @description  Выделяй текст маркером на любом сайте, вешай тему и стиль, ищи по всей базе, выгружай в библиотеку.
 // @author       Aziz
 // @homepageURL  https://github.com/abdurahhiimov/chat-marker-en
@@ -9,6 +9,7 @@
 // @updateURL    https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/ru/chat-marker.user.js
 // @downloadURL  https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/ru/chat-marker.user.js
 // @match        *://*/*
+// @match        file:///*
 // @exclude      *://docs.google.com/*
 // @exclude      *://mail.google.com/*
 // @grant        GM_setValue
@@ -21,20 +22,26 @@
 // ==/UserScript==
 
 /*
- * Модель простая: есть теги, у каждого свой цвет. Выделяешь текст — выбираешь тег,
- * выделение красится в его цвет. Нет нужного тега — создаёшь на месте, за два клика.
+ * The model is simple: there are tags, each with its own color. Select text, pick
+ * a tag, and the selection takes that color. No tag that fits — make one, two clicks.
  *
- * Хранилище: если менеджер даёт GM-хранилище (Tampermonkey даёт), база одна на все
- * сайты сразу. Без него пришлось бы держать отдельную базу на каждом домене —
- * скрипт про это честно предупредит в панели.
+ * Storage: if the manager offers GM storage (Tampermonkey does), one database covers
+ * every site at once. Without it you'd have to keep a separate database per domain —
+ * the script says so plainly in the panel.
  */
 
 (function () {
   'use strict';
 
   /* ================================================================== *
-   * КОНСТАНТЫ
+   * CONSTANTS
    * ================================================================== */
+
+  /* Interface language. Every visible string is written as L('English', 'Русский')
+     right where it's used, so a fix is made once and both languages get it. */
+  const DEFAULT_LANG = 'ru';      // empty: follow the browser. scripts/build.py fills it in for ru/
+  let LANG = DEFAULT_LANG || (/^ru\b/i.test(navigator.language || '') ? 'ru' : 'en');
+  const L = (en, ru) => (LANG === 'ru' ? ru : en);
 
   const K = {
     db: 'chatmarker.db.v2',
@@ -43,8 +50,8 @@
     legacyDb: 'chatmarker.v1',
   };
 
-  /* Жёлтый закреплён за «без темы» и в палитре тем не встречается —
-     увидел жёлтое, значит это неразобранное. */
+  /* Yellow is reserved for "no topic" and never turns up in the topic palette —
+     if you see yellow, it hasn't been sorted yet. */
   const NO_TAG_COLOR = '#ffd54f';
   const PALETTE = [
     '#81c784', '#64b5f6', '#ef9a9a', '#ce93d8',
@@ -73,8 +80,8 @@
     + " stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'>"
     + "<path d='M8.5 20.5H20'/><path d='M13 5.5l6 6-7.5 7.5H7L3.5 15.5z'/></svg>";
 
-  /* Цветовое колесо: восемь секторов и светлая сердцевина. Понятнее,
-     чем безымянный кружок, и сразу читается как «выбрать цвет». */
+  /* Color wheel: eight sectors and a light core. Clearer than a nameless
+     circle, and it reads at once as "pick a color". */
   const WHEEL_SVG = (() => {
     const cols = ['#ef5350','#ffa726','#ffd54f','#81c784','#4db6ac','#64b5f6','#7e57c2','#ec407a'];
     const r = 9, cx = 12, cy = 12;
@@ -87,37 +94,41 @@
     return `<svg viewBox='0 0 24 24' width='17' height='17'>${seg}<circle cx='12' cy='12' r='3.6' fill='#f5efe6'/></svg>`;
   })();
 
-  /* Стили выделения. Курсив и настоящий жирный на странице невозможны:
-   * ::highlight() умеет только цвет, заливку, подчёркивание, тень и обводку.
-   * Поэтому «жирный» подделываем тенью, а курсив живёт только в библиотеке. */
-  /* Цвет — это всегда заливка. Жирный, подчёркивание и зачёркивание —
-     независимые переключатели поверх неё, как в любом текстовом редакторе.
-     Сами они цвета не несут: подчёркивание и зачёркивание рисуются цветом
-     текста самой страницы, жирный просто утолщает шрифт. */
+  /* Selection styles. Italics and real bold aren't possible on the page:
+   * ::highlight() can only do color, fill, underline, shadow and outline.
+   * So "bold" is faked with a shadow, and italics live only in the library. */
+  /* Color is always the fill. Bold, underline and strikethrough are
+     independent toggles on top of it, like in any text editor.
+     They carry no color of their own: underline and strikethrough are drawn in
+     the page's own text color, and bold just thickens the font. */
   const FORMATS = [
-    { id: 'b', label: 'Жирный',       html: "<b style='font-weight:800'>B</b>" },
-    { id: 'u', label: 'Подчёркнутый', html: "<u>U</u>" },
-    { id: 's', label: 'Зачёркнутый',  html: "<s>S</s>" },
+    { id: 'b', get label() { return L('Bold', 'Жирный'); }, html: "<b style='font-weight:800'>B</b>" },
+    { id: 'u', get label() { return L('Underline', 'Подчёркнутый'); }, html: "<u>U</u>" },
+    { id: 's', get label() { return L('Strikethrough', 'Зачёркнутый'); }, html: "<s>S</s>" },
   ];
 
-  /* Быстрые темы, которые предлагаются всегда, даже на пустой базе. */
+  /* Quick topics that are always offered, even on an empty database. */
   /* ================================================================== *
-   * ХРАНИЛИЩЕ
+   * STORAGE
    * ================================================================== */
 
   const GM_SYNC = typeof GM_setValue === 'function' && typeof GM_getValue === 'function';
   const GM_ASYNC = !GM_SYNC && typeof GM !== 'undefined' && GM && typeof GM.setValue === 'function';
-  const SHARED = GM_SYNC || GM_ASYNC;   // одна база на все сайты или по базе на домен
+  const SHARED = GM_SYNC || GM_ASYNC;   // one database for every site, or one per domain
 
+  /* localStorage belongs to the page: whatever we put there, the site can read.
+     Up to 1.2.1 the whole database was mirrored into it, so every site you opened
+     could see every highlight. Now it's used only when the script manager gives no
+     storage of its own, and then it holds only what was marked on that one site. */
   const store = {
     read(key, fallback) {
       try {
         let raw = null;
         if (GM_SYNC) raw = GM_getValue(key, null);
-        if (raw == null) raw = localStorage.getItem(key);
+        else if (!GM_ASYNC) raw = localStorage.getItem(key);
         return raw ? JSON.parse(raw) : fallback;
       } catch (e) {
-        console.warn('[ChatMarker] чтение хранилища:', e);
+        console.warn('[ChatMarker] storage read:', e);
         return fallback;
       }
     },
@@ -125,36 +136,55 @@
       const raw = JSON.stringify(value);
       try {
         if (GM_SYNC) GM_setValue(key, raw);
-        else if (GM_ASYNC) Promise.resolve(GM.setValue(key, raw)).catch(() => {});
-      } catch { /* зеркало не критично */ }
-      try { localStorage.setItem(key, raw); } catch { /* переполнение — переживём */ }
-    },
-    async pullAsync(key) {
-      if (!GM_ASYNC || typeof GM.getValue !== 'function') return null;
-      try {
-        const raw = await GM.getValue(key, null);
-        return raw ? JSON.parse(raw) : null;
-      } catch { return null; }
+        else if (GM_ASYNC) Promise.resolve(GM.setValue(key, raw)).catch(e => console.warn('[ChatMarker] storage write:', e));
+        else localStorage.setItem(key, raw);
+      } catch (e) { console.warn('[ChatMarker] storage write:', e); }
     },
   };
 
-  let DB = store.read(K.db, null);
-  let TAGS = store.read(K.tags, null);
-  let SET = Object.assign(
-    { panelOpen: false, showFab: true, lastTag: null, lastExportCount: 0, limit: 10000 },
-    store.read(K.settings, {})
-  );
+  /** What this page's localStorage still holds from older versions. */
+  function readPageCopy(key) {
+    try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
+  }
 
-  /* ---------------- кольцевой буфер ------------------------------------
-   * Браузер — рабочий буфер, а не архив. Когда выдержек становится больше
-   * лимита, самые старые вытесняются — но ТОЛЬКО те, что уже уехали
-   * в библиотеку. Невыгруженное не трогаем никогда, даже сверх лимита.
+  /** Wipe the copies that versions up to 1.2.1 left on the sites you visited. */
+  function wipePageCopies() {
+    if (!SHARED) return;
+    for (const key of [K.db, K.tags, K.settings]) {
+      try { localStorage.removeItem(key); } catch { /* storage is blocked here, so there's no copy */ }
+    }
+  }
+
+  const SET_DEFAULTS = { panelOpen: false, showFab: true, lastTag: null, lastExportCount: 0, limit: 10000 };
+  let rescued = false;      // the base came from the page and isn't in the manager's storage yet
+  let DB = null, TAGS = null, SET = Object.assign({}, SET_DEFAULTS);
+
+  function adopt(db, tags, set) {
+    // nothing in the manager's storage yet: an old version may have left its base on this page
+    if (SHARED && !db) { db = readPageCopy(K.db); tags = tags || readPageCopy(K.tags); rescued = !!db; }
+    DB = db; TAGS = tags;
+    SET = Object.assign({}, SET_DEFAULTS, set || {});
+    if (SET.lang === 'ru' || SET.lang === 'en') LANG = SET.lang;
+  }
+
+  /** Load everything before the interface starts. In Safari the storage is async,
+   *  and starting on an empty base would overwrite the real one on the first save. */
+  async function loadAll() {
+    if (!GM_ASYNC) return adopt(store.read(K.db, null), store.read(K.tags, null), store.read(K.settings, {}));
+    const get = async key => { const raw = await GM.getValue(key, null); return raw ? JSON.parse(raw) : null; };
+    adopt(await get(K.db), await get(K.tags), await get(K.settings));
+  }
+
+  /* ---------------- ring buffer ----------------------------------------
+   * The browser is a working buffer, not an archive. Once there are more
+   * highlights than the limit, the oldest get evicted — but ONLY the ones
+   * already sent to the library. Un-exported ones are never touched.
    */
   function prune() {
     const limit = Math.max(100, SET.limit || 10000);
     if (DB.highlights.length <= limit) return 0;
 
-    // старые сверху: сортируем по дате и выбрасываем выгруженные
+    // oldest first: sort by date and throw out the exported ones
     const order = DB.highlights
       .map((h, i) => ({ i, at: h.createdAt || '', exp: !!h.exp }))
       .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
@@ -163,7 +193,7 @@
     let need = DB.highlights.length - limit;
     for (const o of order) {
       if (need <= 0) break;
-      if (!o.exp) continue;           // не выгружено — не трогаем
+      if (!o.exp) continue;           // not exported — leave it alone
       drop.add(o.i); need--;
     }
     if (!drop.size) return 0;
@@ -176,16 +206,16 @@
   const saveTags = () => store.write(K.tags, TAGS);
   const saveSet = () => store.write(K.settings, SET);
 
-  /* ---------------- перенос старой базы (цвета-смыслы -> теги) -------- */
+  /* ---------------- old database migration (color meanings -> tags) -- */
 
-  const LEGACY_TAGS = {
-    yellow: { name: 'формулировка', color: '#ffd54f' },
-    green:  { name: 'идея',         color: '#81c784' },
-    blue:   { name: 'факт',         color: '#64b5f6' },
-    red:    { name: 'спорно',       color: '#ef9a9a' },
-  };
+  const legacyTags = () => ({
+    yellow: { name: L('wording', 'формулировка'),   color: '#ffd54f' },
+    green:  { name: L('idea', 'идея'),      color: '#81c784' },
+    blue:   { name: L('fact', 'факт'),      color: '#64b5f6' },
+    red:    { name: L('debatable', 'спорно'), color: '#ef9a9a' },
+  });
 
-  /** Старые записи: взаимоисключающий style и флаг quote → набор форматов. */
+  /** Old records: a mutually exclusive style plus a quote flag → a set of formats. */
   function upgradeFormats() {
     let touched = 0;
     for (const h of DB.highlights) {
@@ -203,18 +233,16 @@
     return touched;
   }
 
-  function migrate() {
-    if (DB && TAGS) return false;
-    DB = DB || { highlights: [] };
-    TAGS = TAGS || { list: [] };
+  function migrate(fresh) {
+    if (!fresh) return false;
 
-    const old = store.read(K.legacyDb, null);
+    const old = store.read(K.legacyDb, null) || readPageCopy(K.legacyDb);
     if (!old || !Array.isArray(old.highlights) || !old.highlights.length) return false;
 
     for (const h of old.highlights) {
-      // если в заметке был хештег — он и становится тегом, иначе берём смысл цвета
+      // if the note had a hashtag, that becomes the tag; otherwise take the color's meaning
       const fromNote = (String(h.note || '').match(/#([^\W\d_][\w-]{1,39})/u) || [])[1];
-      const legacy = LEGACY_TAGS[h.color] || LEGACY_TAGS.yellow;
+      const legacy = legacyTags()[h.color] || legacyTags().yellow;
       const name = (fromNote || legacy.name).toLowerCase();
       const tag = ensureTag(name, legacy.color);
       DB.highlights.push({
@@ -231,12 +259,12 @@
       });
     }
     saveDB(); saveTags();
-    console.log('[ChatMarker] перенесено из старой базы:', DB.highlights.length);
+    console.log('[ChatMarker] migrated from the old database:', DB.highlights.length);
     return true;
   }
 
   /* ================================================================== *
-   * ТЕГИ
+   * TAGS
    * ================================================================== */
 
   function tagByName(name) {
@@ -265,8 +293,8 @@
     return t;
   }
 
-  /** «Вести документ по теме» — флаг живёт на самой теме и уезжает в выгрузке,
-      сборщик библиотеки по нему делает .docx в папке «06 Документы». */
+  /** "Keep a document for this topic" — the flag lives on the topic itself and
+      travels in the export; the library builder turns it into a .docx in "06 Documents". */
   function toggleTagDoc(name) {
     const t = tagByName(name);
     if (!t) return false;
@@ -275,11 +303,11 @@
     return !!t.doc;
   }
 
-  /** Удаление темы. Выдержки либо остаются без темы, либо уходят вместе с ней —
-      решаем в момент удаления, кнопка одна. */
-  /* Надгробия. Выгрузка — полный дамп браузера, и по ней не отличить
-     «пользователь удалил» от «вытеснено буфером». Поэтому удаления помним
-     отдельно: библиотека по этому списку удаляет у себя, а вытесненное — нет. */
+  /** Deleting a topic. Highlights either stay with no topic or leave with it —
+      you decide at the moment of deletion, there's one button. */
+  /* Tombstones. The export is a full dump of the browser, and from it you can't
+     tell "the user deleted this" from "the buffer evicted it". So deletions are
+     remembered separately: the library deletes by that list, evictions it doesn't. */
   const TOMB_KEEP = 2000;
 
   function bury(id) {
@@ -330,7 +358,7 @@
     saveSet();
   }
 
-  /** Теги по свежести использования — то, что чаще всего под рукой. */
+  /** Tags by how recently they were used — whatever's most often at hand. */
   function recentTags() {
     return TAGS.list.slice().sort((a, b) => (b.usedAt || 0) - (a.usedAt || 0));
   }
@@ -342,7 +370,7 @@
   }
 
   /* ================================================================== *
-   * УТИЛИТЫ
+   * UTILITIES
    * ================================================================== */
 
   const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -350,30 +378,48 @@
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
   const fmtDate = iso => {
-    try { return new Date(iso).toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' }); }
+    try { return new Date(iso).toLocaleString(L('en-US', 'ru-RU'), { dateStyle: 'medium', timeStyle: 'short' }); }
     catch { return iso; }
   };
 
-  const pageKey = () => location.hostname + '::' + location.pathname;
+  const IS_PDF = document.contentType === 'application/pdf';
 
-  /* Данные из хранилища и импорта — недоверенные: то, что уходит в атрибуты
-     и в <style>, пропускаем через фильтр, а не через веру в лучшее. */
+  /* A PDF behind an address like /download?id=7 differs from its neighbours only by
+     the query, so there the query is part of the key. */
+  const pageKey = () => location.hostname + '::' + location.pathname
+    + (IS_PDF && !/\.pdf$/i.test(location.pathname) ? location.search : '');
+
+  /** PDF page number: our reader puts it into `page`, a desktop capture into the address. */
+  function pageOf(h) {
+    const n = parseInt(h.page || (/^file:.*#page=(\d+)/.exec(h.url || '') || [])[1], 10);
+    return n > 0 ? n : 0;
+  }
+  const pageLabel = h => (pageOf(h) ? L('p. ', 'стр. ') + pageOf(h) : '');
+
+  /* Data from storage and from imports is untrusted: whatever goes into attributes
+     and into <style> runs through a filter, not through hoping for the best. */
   const HEX_RE = /^#[0-9a-f]{6}$/i;
   const safeColor = c => (typeof c === 'string' && HEX_RE.test(c)) ? c : NO_TAG_COLOR;
 
-  /* Ссылка на точное место в источнике — штатные текстовые фрагменты браузера.
-   * Формат: страница#:~:text=перед-,точный кусок,-после
-   * Браузер сам прокрутит к месту и подсветит его. У нас все три части
-   * уже лежат в якоре, так что это чистая перепаковка данных. */
+  /* A link to the exact spot in the source — the browser's own text fragments.
+   * Format: page#:~:text=prefix-,exact chunk,-suffix
+   * The browser scrolls to the spot and highlights it by itself. We already have
+   * all three parts in the anchor, so this is pure repacking of data. */
   const SPA_HOSTS = /(^|\.)(claude\.ai|chatgpt\.com|chat\.openai\.com|gemini\.google\.com|aistudio\.google\.com)$/i;
 
   function fragmentUrl(h) {
     const base = (h.url || '').split('#')[0];
-    if (!base || !h.anchor) return '';
+    if (!base) return '';
+    if (pageOf(h)) {
+      try { if (['http:', 'https:', 'file:'].includes(new URL(base).protocol)) return base + '#page=' + pageOf(h); }
+      catch { /* not an address */ }
+      return '';
+    }
+    if (!h.anchor) return '';
     try {
       const u = new URL(base);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';   // javascript: и прочее
-      // в чатах контент подгружается после перехода — фрагмент не сработает
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';   // javascript: and the like
+      // in chats the content loads after navigation — the fragment won't fire
       if (SPA_HOSTS.test(u.hostname)) return base;
     } catch { return ''; }
 
@@ -381,12 +427,12 @@
     const ex = String(h.anchor.exact || '').replace(/\s+/g, ' ').trim();
     if (!ex) return base;
 
-    /* Контекст (префикс и суффикс) сюда сознательно не идёт.
-       Наш индекс склеивает соседние блоки без пробела, поэтому суффикс
-       часто выглядит как «.Следующий абзац» — в реальном тексте страницы
-       такого нет, и браузер не находит место. Начала и конца куска хватает:
-       он должен целиком лежать в пределах блока, а сам диапазон блоки
-       пересекать может. */
+    /* Context (prefix and suffix) deliberately doesn't go in here.
+       Our index glues neighbouring blocks together with no space, so the suffix
+       often looks like ".Next paragraph" — no such thing exists in the page's
+       real text, and the browser can't find the spot. The head and the tail of
+       the chunk are enough: each has to sit entirely inside one block, while the
+       range as a whole may cross blocks. */
     let dir;
     if (ex.length > 70) {
       const head = ex.slice(0, 40).replace(/\s\S*$/, '');
@@ -404,9 +450,9 @@
   }
 
   /* ================================================================== *
-   * ИНДЕКС ТЕКСТА СТРАНИЦЫ
-   * Весь видимый текст в одну строку + карта символ → текстовый узел.
-   * Никаких селекторов конкретного сайта, поэтому работает где угодно.
+   * PAGE TEXT INDEX
+   * All visible text in one string + a map from character → text node.
+   * No site-specific selectors, so it works anywhere.
    * ================================================================== */
 
   let textIndex = null;
@@ -461,11 +507,31 @@
 
   function charOffsetOfPoint(node, offset) {
     if (!textIndex) return -1;
-    const e = textIndex.nodes.find(x => x.node === node);
-    return e ? e.start + offset : -1;
+    if (node && node.nodeType === Node.TEXT_NODE) {
+      const e = textIndex.nodes.find(x => x.node === node);
+      return e ? e.start + offset : -1;
+    }
+    /* The edge of a selection isn't always inside text: let go of the mouse between
+       words or paragraphs and the browser reports an element. Take the nearest text
+       after that point, otherwise the popup silently never shows up. */
+    const point = document.createRange();
+    try { point.setStart(node, offset); point.collapse(true); } catch { return -1; }
+    for (const e of textIndex.nodes) {
+      try { if (point.comparePoint(e.node, 0) >= 0) return e.start; } catch { /* node left the document */ }
+    }
+    return textIndex.text.length;
   }
 
-  /* ---------------- якорь: текст + контекст (W3C text-quote) ---------- */
+  /** The PDF reader marks every page with data-cm-page. */
+  function pdfPageOf(range) {
+    if (!IS_PDF) return undefined;
+    const n = range.startContainer;
+    const el = n.nodeType === Node.ELEMENT_NODE ? n : n.parentElement;
+    const p = el && el.closest('[data-cm-page]');
+    return (p && parseInt(p.dataset.cmPage, 10)) || undefined;
+  }
+
+  /* ---------------- anchor: text + context (W3C text-quote) ---------- */
 
   function makeAnchor(range) {
     if (!textIndex) buildTextIndex();
@@ -503,18 +569,18 @@
   }
 
   /* ================================================================== *
-   * ОТРИСОВКА  (CSS Custom Highlight API — DOM не трогаем вообще)
+   * PAINTING  (CSS Custom Highlight API — we never touch the DOM)
    * ================================================================== */
 
   const HAS_API = typeof CSS !== 'undefined' && CSS.highlights;
   let painted = [];              // [{id, range, start, end}]
-  let paintedNames = new Set();  // какие регистры сейчас заняты
+  let paintedNames = new Set();  // which highlight registers are taken now
   const styleEl = document.createElement('style');
 
   const colorKey = hex => 'cm' + String(hex).replace(/[^0-9a-f]/gi, '').toLowerCase();
 
-  /** Правило ::highlight() для цвета и набора форматов.
-   *  fmt — строка из букв b, u, s в этом порядке. */
+  /** The ::highlight() rule for a color and a set of formats.
+   *  fmt is a string of the letters b, u, s in that order. */
   function styleRule(hex, fmt) {
     const out = [`background-color: ${hex}80;`];
     if (fmt.includes('b')) out.push('text-shadow: 0 0 .45px currentColor, 0 0 .45px currentColor;');
@@ -532,7 +598,7 @@
 
   const FMT_COMBOS = ['', 'b', 'u', 's', 'bu', 'bs', 'us', 'bus'];
 
-  /** Набор форматов выдержки в виде строки-ключа. */
+  /** A highlight's set of formats as a key string. */
   function fmtKey(h) {
     const f = (h && h.fmt) || [];
     return ['b', 'u', 's'].filter(x => f.includes(x)).join('');
@@ -545,19 +611,19 @@
                             ...TAGS.list.map(t => safeColor(t.color)),
                             ...PALETTE,
                             ...DB.highlights.map(h => safeColor(h.color))]);
-    // Перегенерация <style> заставляет браузер пересчитать стили всей страницы.
-    // На длинной переписке это и есть те самые залипания, поэтому делаем это
-    // только когда набор цветов действительно изменился.
+    // Regenerating <style> makes the browser recompute styles for the whole page.
+    // On a long conversation that's exactly what causes the stalls, so we only do
+    // it when the set of colors has actually changed.
     const sig = [...colors].sort().join(',');
     if (sig === styleSig) return;
     styleSig = sig;
-    let css = BASE_CSS;
+    let css = '';
     for (const hex of colors) {
       const k = colorKey(hex);
       for (const f of FMT_COMBOS) {
         const n = f || 'x';
         css += `\n::highlight(${k}${n}) { ${styleRule(hex, f)} }`;
-        // отдельный набор для живого превью — настоящие выделения не затрагиваем
+        // a separate set for the live preview — real highlights stay untouched
         css += `\n::highlight(p${k}${n}) { ${styleRule(hex, f)} }`;
       }
     }
@@ -566,7 +632,7 @@
     styleEl.textContent = css;
   }
 
-  const orphans = new Set();   // не нашлись на этой странице — рантайм, не данные
+  const orphans = new Set();   // not found on this page — runtime state, not data
 
   function repaint() {
     if (!HAS_API) return;
@@ -599,7 +665,7 @@
 
   let lastRepaint = 0;
   let repaintQueued = null;
-  let repaintWhenVisible = false;   // вкладка спрятана — перерисуем на возврате
+  let repaintWhenVisible = false;   // tab is hidden — repaint when it comes back
 
   const runRepaint = () => {
     const go = () => {
@@ -609,8 +675,8 @@
     };
     if (document.hidden) { repaintWhenVisible = true; return; }
     const wait = 1500 - (Date.now() - lastRepaint);
-    if (wait > 0) {                       // отбросить нельзя: мутации уже были,
-      if (repaintQueued) return;          // выделения могут стоять по старым местам
+    if (wait > 0) {                       // can't drop it: mutations already happened,
+      if (repaintQueued) return;          // highlights may sit in the old places
       repaintQueued = setTimeout(() => { repaintQueued = null; runRepaint(); }, wait + 50);
       return;
     }
@@ -624,11 +690,11 @@
   });
 
   /* ================================================================== *
-   * СТИЛИ
+   * STYLES
    * ================================================================== */
 
   const BASE_CSS = `
-    #cm-root { position: fixed; inset: 0; pointer-events: none; z-index: 2147483000;
+    #cm-root { position: absolute; inset: 0; pointer-events: none;
                font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
                color: #e8e8ec; }
     #cm-root * { box-sizing: border-box; }
@@ -636,14 +702,14 @@
     #cm-root button { cursor: pointer; }
     #cm-root [hidden] { display: none !important; }
 
-    /* Матовое стекло: полупрозрачный фон с размытием, крупные скругления,
-       тонкая светлая кромка. Одна база для всплывашки, карточки и панели. */
-    /* Жидкое стекло: сильное размытие, лёгкая осветляющая плёнка,
-       яркий блик по верхней кромке и мягкая тень под стеклом. */
+    /* Frosted glass: a translucent blurred background, big rounded corners,
+       a thin light edge. One base for the popup, the card and the panel. */
+    /* Liquid glass: heavy blur, a light brightening film,
+       a bright glint along the top edge and a soft shadow under the glass. */
     .cm-pop, .cm-panel, .cm-card {
       background:
         linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 45%, rgba(255,255,255,.015)),
-        rgba(18, 19, 24, .38);
+        rgba(18, 19, 24, .80);   /* lighter than this and the buttons vanish on a white page */
       -webkit-backdrop-filter: blur(30px) saturate(165%);
       backdrop-filter: blur(30px) saturate(165%);
       border: 1px solid rgba(255,255,255,.16);
@@ -655,9 +721,9 @@
     }
     .cm-pop { position: absolute; pointer-events: auto; border-radius: 22px; padding: 11px; min-width: 320px; }
 
-    /* Всплывашка живёт поверх текста доли секунды — ей прозрачность к лицу.
-       Панель и карточка заметки — рабочие поверхности: на белой странице сквозь
-       них ничего просвечивать не должно, иначе текст не прочитать. */
+    /* The popup sits over the text for a fraction of a second — transparency suits it.
+       The panel and the note card are working surfaces: on a white page nothing
+       should show through them, or you can't read the text. */
     .cm-panel, .cm-card {
       background:
         linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.028) 45%, rgba(255,255,255,.012)),
@@ -719,7 +785,7 @@
               margin-left: auto; }
     .cm-del:hover { background: linear-gradient(180deg, rgba(255,90,90,.34), rgba(255,90,90,.14));
                     color: #fff; }
-    /* «Выделить» — отдельная широкая жёлтая кнопка на всю ширину окна */
+    /* "Highlight" — a separate wide yellow button across the whole popup */
     .cm-chip.mark { display: flex; width: 100%; height: 38px; justify-content: center; gap: 9px;
                     font-size: 13.5px; font-weight: 600; color: #2a2205; border-radius: 13px;
                     border-color: rgba(255,255,255,.28); letter-spacing: .01em;
@@ -864,8 +930,18 @@
   `;
 
   /* ================================================================== *
-   * КАРКАС UI
+   * UI SHELL
    * ================================================================== */
+
+  /* The interface lives in a closed shadow root. The panel shows highlights from
+     every site you've been to, so the page you're on must not be able to read it. */
+  const hostEl = document.createElement('div');
+  hostEl.id = 'cm-root';
+  hostEl.style.cssText = 'all: initial !important; position: fixed !important; inset: 0 !important;'
+    + ' display: block !important; pointer-events: none !important; z-index: 2147483000 !important;';
+  const shadow = hostEl.attachShadow({ mode: 'closed' });
+  const uiStyle = document.createElement('style');
+  uiStyle.textContent = BASE_CSS;
 
   const root = document.createElement('div');
   root.id = 'cm-root';
@@ -875,26 +951,29 @@
   const toastHost = document.createElement('div');
   const fab = document.createElement('button');
   fab.className = 'cm-fab';
-  fab.title = 'Выдержки (Alt+H)';
   fab.innerHTML = '✎<b>0</b>';
 
   function mount() {
     document.head.appendChild(styleEl);
     ensureColorStyles();
     root.append(barHost, cardHost, panelHost, toastHost, fab);
-    document.body.appendChild(root);
+    shadow.append(uiStyle, root);
+    document.body.appendChild(hostEl);
+    applyLang();
     fab.addEventListener('click', () => togglePanel());
   }
 
-  /* Стили живут в <head>, интерфейс — в <body>. Одностраничные приложения,
-     которые переписывают <head> при переходах (LinkedIn так делает), могут
-     снести стили, оставив интерфейс на месте — и тогда вся панель, которая
-     всегда в DOM и прячется только стилями, вываливается на страницу голым
-     текстом. Проверка дешёвая, поэтому проверяем. */
+  function applyLang() {
+    hostEl.dataset.lang = LANG;        // the PDF reader takes its language from here
+    fab.title = L('Highlights (Alt+H)', 'Выдержки (Alt+H)');
+  }
+
+  /* Single-page apps that rewrite <head> or <body> on navigation (LinkedIn does)
+     can throw out the highlight colors or the whole interface. Cheap to check. */
   function keepShellAlive() {
-    // textContent переживает открепление — цветовые правила вернутся вместе с ним
+    // textContent survives the detach, so the colour rules come back with it
     if (!styleEl.isConnected && document.head) document.head.appendChild(styleEl);
-    if (!root.isConnected && document.body) document.body.appendChild(root);
+    if (!hostEl.isConnected && document.body) document.body.appendChild(hostEl);
   }
 
   function toast(msg) {
@@ -905,10 +984,10 @@
   function place(el, rect) {
     const w = el.offsetWidth || 320, h = el.offsetHeight || 60;
     const vw = window.innerWidth, vh = window.innerHeight;
-    // над выделением, а если сверху не помещается — под ним
+    // above the selection, and below it if there's no room on top
     let top = rect.top - h - 10;
     if (top < 8) top = rect.bottom + 10;
-    // и в любом случае не выпускаем за пределы экрана
+    // and in any case don't let it off the screen
     top = Math.max(8, Math.min(top, vh - h - 8));
     let left = rect.left + rect.width / 2 - w / 2;
     left = Math.max(8, Math.min(left, vw - w - 8));
@@ -917,16 +996,16 @@
   }
 
   /* ================================================================== *
-   * ПАНЕЛЬКА ПРИ ВЫДЕЛЕНИИ
+   * SELECTION POPUP
    * ================================================================== */
 
   let pending = null;   // {anchor, range, rect, overlap:[], style}
   let barMode = 'tags'; // tags | search | new | all
-  let draftTag = null;  // черновик новой темы в режиме new
+  let draftTag = null;  // draft of a new topic in new mode
 
-  /** Держим выделенный кусок подсвеченным, пока идёт выбор темы.
-   *  Иначе после клика в панельку системное выделение слетает
-   *  и непонятно, что именно ты взял. */
+  /** Keep the selected chunk lit while the topic is being picked.
+   *  Otherwise the system selection drops the moment you click the popup
+   *  and it's not clear what you actually grabbed. */
   function paintDraft(range) {
     if (!HAS_API) return;
     try { CSS.highlights.set('cm-draft', new Highlight(range)); } catch { /* ok */ }
@@ -940,7 +1019,7 @@
     barHost.innerHTML = '';
     pending = null; barMode = 'tags'; draftTag = null;
     clearPreview(); clearDraft();
-    if (wasOpen) repaintSoon();   // observer молчал, пока шёл выбор — догоняем
+    if (wasOpen) repaintSoon();   // the observer stayed quiet during the pick — catch up
   }
 
   function overlappingIds(startChar, endChar) {
@@ -951,7 +1030,6 @@
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || !sel.rangeCount) return closeBar();
     const range = sel.getRangeAt(0);
-    if (range.startContainer.parentElement && range.startContainer.parentElement.closest('#cm-root')) return closeBar();
     const text = sel.toString();
     if (!text || text.trim().length < 2) return closeBar();
 
@@ -970,21 +1048,21 @@
       rect: range.getBoundingClientRect(),
       overlap: overlappingIds(s, e),
       fmt: [],
-      color: null,        // null — цвет ещё не выбран, берём у темы
+      color: null,        // null — no color picked yet, take the topic's
     };
     paintDraft(pending.range);
-    // всегда начинаем с обычного ряда: «Выделить» доступно и на пустой базе,
-    // а новая тема заводится плюсом в нижнем ряду
+    // always start with the normal row: "Highlight" works on an empty base too,
+    // and a new topic is created with the plus in the bottom row
     barMode = 'tags';
     draftTag = null;
     renderBar();
   }
 
-  /* ---------------- подсказки для новой темы ------------------------- */
+  /* ---------------- hints for a new topic ---------------------------- */
 
-  /* ---------------- хэштег из названия -------------------------------- */
+  /* ---------------- hashtag from the name ----------------------------- */
 
-  /** Латиница остаётся латиницей, кириллица — кириллицей: как написал, так и будет. */
+  /** Latin stays Latin, Cyrillic stays Cyrillic: what you typed is what you get. */
   function slugify(name) {
     return String(name || '').trim().toLowerCase()
       .replace(/[^\p{L}\p{N}\s\-_]/gu, '')
@@ -994,19 +1072,19 @@
       .slice(0, 40);
   }
 
-  const TRANSLIT = { а:'a',б:'b',в:'v',г:'g',д:'d',е:'e',ё:'e',ж:'zh',з:'z',и:'i',й:'y',к:'k',л:'l',м:'m',
-    н:'n',о:'o',п:'p',р:'r',с:'s',т:'t',у:'u',ф:'f',х:'h',ц:'c',ч:'ch',ш:'sh',щ:'sch',ъ:'',ы:'y',ь:'',
-    э:'e',ю:'yu',я:'ya' };
+  const TRANSLIT = { \u0430:'a',\u0431:'b',\u0432:'v',\u0433:'g',\u0434:'d',\u0435:'e',\u0451:'e',\u0436:'zh',\u0437:'z',\u0438:'i',\u0439:'y',\u043a:'k',\u043b:'l',\u043c:'m',
+    \u043d:'n',\u043e:'o',\u043f:'p',\u0440:'r',\u0441:'s',\u0442:'t',\u0443:'u',\u0444:'f',\u0445:'h',\u0446:'c',\u0447:'ch',\u0448:'sh',\u0449:'sch',\u044a:'',\u044b:'y',\u044c:'',
+    \u044d:'e',\u044e:'yu',\u044f:'ya' };   // Cyrillic keys written as \u escapes: the source file stays ASCII
   function translit(s) {
     return slugify(String(s).toLowerCase().split('').map(c => (c in TRANSLIT ? TRANSLIT[c] : c)).join(''));
   }
 
-  /* ---------------- отрисовка панельки -------------------------------- */
+  /* ---------------- rendering the popup ------------------------------- */
 
   let previewName = null;
 
-  /** Живое превью: кусок сразу показан выбранным цветом и форматами,
-   *  ещё до сохранения. Отдельные регистры — настоящие выделения не трогаем. */
+  /** Live preview: the chunk is shown in the chosen color and formats right
+   *  away, before saving. Separate registers — real highlights stay untouched. */
   function previewDraft() {
     if (!pending || !HAS_API) return;
     if (previewName) { CSS.highlights.delete(previewName); previewName = null; }
@@ -1021,8 +1099,8 @@
     previewName = null;
   }
 
-  /** Какой цвет сейчас показывать: явно выбранный, цвет создаваемой темы,
-   *  цвет последней использованной темы или жёлтый «без темы». */
+  /** Which color to show now: the one picked explicitly, the color of the topic
+   *  being created, the last used topic's color, or the yellow "no topic". */
   function pendingColor() {
     if (pending && pending.color) return pending.color;
     if (draftTag && draftTag.color) return draftTag.color;
@@ -1031,20 +1109,20 @@
     return (last && last.color) || NO_TAG_COLOR;
   }
 
-  /** Нижний ряд — функции: цвет, форматы, создание темы и удаление.
-   *  Он не меняется никогда: что бы ни происходило сверху, органы
-   *  управления остаются на месте. */
+  /** The bottom row is the functions: color, formats, creating a topic, deleting.
+   *  It never changes: whatever happens above it, the controls stay
+   *  where they are. */
   function formatRow() {
     const on = id => (pending.fmt || []).includes(id) ? 'on' : '';
     return `<div class="cm-styles">
-      <button class="cm-st cm-swatch" data-act="palette" title="Цвет выделения">
+      <button class="cm-st cm-swatch" data-act="palette" title="${L('Highlight color', 'Цвет выделения')}">
         <span style="background:${pendingColor()}"></span></button>
       <span class="cm-sep"></span>
       ${FORMATS.map(f => `<button class="cm-st ${on(f.id)}" data-fmt="${f.id}" title="${f.label}">${f.html}</button>`).join('')}
       <span class="cm-sep"></span>
-      <button class="cm-st ${barMode === 'new' ? 'on' : ''}" data-act="new" title="Новая тема">＋</button>
+      <button class="cm-st ${barMode === 'new' ? 'on' : ''}" data-act="new" title="${L('New topic', 'Новая тема')}">＋</button>
       ${pending.overlap.length
-        ? '<button class="cm-st cm-del" data-act="unmark" title="Убрать выделение">' + ERASER_SVG + 'delete</button>'
+        ? L('<button class="cm-st cm-del" data-act="unmark" title="Remove highlight">', '<button class="cm-st cm-del" data-act="unmark" title="Убрать выделение">') + ERASER_SVG + L('delete', 'удалить') + '</button>'
         : ''}
     </div>
     <div class="cm-pal" data-role="pal" hidden>
@@ -1052,11 +1130,11 @@
     </div>`;
   }
 
-  /** Список найденных тем — обновляется отдельно от поля ввода,
-   *  иначе каретка прыгала бы на каждой букве. */
+  /** The list of matching topics — refreshed separately from the input field,
+   *  otherwise the caret would jump on every letter. */
   function searchResults(q) {
     const found = recentTags().filter(t => t.name.includes(String(q || '').toLowerCase())).slice(0, 8);
-    if (!found.length) return '<span style="color:#9a9ca4;font-size:12px">ничего не нашлось — Enter создаст новую</span>';
+    if (!found.length) return L('<span style="color:#9a9ca4;font-size:12px">nothing found — Enter creates a new one</span>', '<span style="color:#9a9ca4;font-size:12px">ничего не нашлось — Enter создаст новую</span>');
     return found.map(t => `<button class="cm-chip" data-tag="${esc(t.name)}">
         <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)}</button>`).join('');
   }
@@ -1067,10 +1145,10 @@
     </button>`;
   }
 
-  /** Прокручиваемый список всех тем — как перечень в настройках мака.
-   *  Клик по строке сразу сохраняет выдержку под эту тему. */
+  /** A scrollable list of every topic — like a list in Mac settings.
+   *  Clicking a row saves the highlight under that topic straight away. */
   function tagList(tags, counts) {
-    if (!tags.length) return '<div class="cm-empty">тем пока нет</div>';
+    if (!tags.length) return L('<div class="cm-empty">no topics yet</div>', '<div class="cm-empty">тем пока нет</div>');
     return `<div class="cm-rows">
       ${tags.map(t => `<button class="cm-row" data-tag="${esc(t.name)}">
           <i class="dot" style="background:${safeColor(t.color)}"></i>
@@ -1092,40 +1170,40 @@
       top = `
         <div class="cm-new">
           <div class="cm-row1">
-            <input type="text" data-role="tagname" placeholder="Название новой темы" value="${esc(name)}" autocomplete="off">
-            <button class="cm-chip go" data-act="create">Сохранить</button>
-            <button class="cm-chip ghost" data-act="cancel">Отмена</button>
+            <input type="text" data-role="tagname" placeholder="${L('New topic name', 'Название новой темы')}" value="${esc(name)}" autocomplete="off">
+            <button class="cm-chip go" data-act="create">${L('Save', 'Сохранить')}</button>
+            <button class="cm-chip ghost" data-act="cancel">${L('Cancel', 'Отмена')}</button>
           </div>
-          ${name ? `<div class="cm-hint">тег <code data-role="slug">#${esc(slug)}</code>
-              <button data-act="editslug">изменить</button></div>` : ''}
+          ${name ? `<div class="cm-hint">${L('tag', 'тег')} <code data-role="slug">#${esc(slug)}</code>
+              <button data-act="editslug">${L('change', 'изменить')}</button></div>` : ''}
         </div>`;
     } else if (barMode === 'search') {
       const q = (draftTag && draftTag.q) || '';
       top = `
         <div class="cm-new">
           <div class="cm-row1">
-            <input type="text" data-role="find" placeholder="Тема…" value="${esc(q)}" autocomplete="off">
-            <button class="cm-chip ghost" data-act="less">закрыть</button>
+            <input type="text" data-role="find" placeholder="${L('Topic', 'Тема')}…" value="${esc(q)}" autocomplete="off">
+            <button class="cm-chip ghost" data-act="less">${L('close', 'закрыть')}</button>
           </div>
           <div class="cm-chips" data-role="results">${searchResults(q)}</div>
         </div>`;
     } else if (barMode === 'all') {
       top = `<div class="cm-all">
           <div class="cm-row1">
-            <input type="text" data-role="find" placeholder="Найти тему…" autocomplete="off">
-            <button class="cm-chip ghost" data-act="less">закрыть</button>
+            <input type="text" data-role="find" placeholder="${L('Find a topic', 'Найти тему')}…" autocomplete="off">
+            <button class="cm-chip ghost" data-act="less">${L('close', 'закрыть')}</button>
           </div>
           <div data-role="results">${tagList(tags, counts)}</div>
         </div>`;
     } else {
-      // Первая строка — крупная жёлтая кнопка «Выделить».
-      // Вторая — две последние темы и многоточие, прижатое вправо.
+      // First row — the big yellow "Highlight" button.
+      // Second — the two most recent topics and an ellipsis pushed right.
       top = `
-        <button class="cm-chip mark" data-act="plain" title="Просто выделить, без темы">
-          ${MARKER_SVG}Выделить</button>
+        <button class="cm-chip mark" data-act="plain" title="${L('Just highlight, no topic', 'Просто выделить, без темы')}">
+          ${MARKER_SVG}${L('Highlight', 'Выделить')}</button>
         ${tags.length ? `<div class="cm-chips row2">
           ${tags.slice(0, 2).map(t => tagChip(t, counts)).join('')}
-          ${tags.length > 2 ? '<button class="cm-chip ghost dots" data-act="all" title="Все темы">⋯</button>' : ''}
+          ${tags.length > 2 ? L('<button class="cm-chip ghost dots" data-act="all" title="All topics">⋯</button>', '<button class="cm-chip ghost dots" data-act="all" title="Все темы">⋯</button>') : ''}
         </div>` : ''}`;
     }
 
@@ -1169,7 +1247,7 @@
         if (box) box.innerHTML = searchResults(v);
         return;
       }
-      // имя запоминаем сразу, иначе клик по формату стирал бы набранное
+      // remember the name at once, otherwise a format click would wipe what you typed
       draftTag = Object.assign({}, draftTag, { name: v, slug: translit(v) });
       const hint = pop.querySelector('[data-role=slug]');
       if (hint) hint.textContent = '#' + draftTag.slug;
@@ -1179,7 +1257,7 @@
 
   function createAndApply() {
     const name = ((draftTag && draftTag.name) || '').trim();
-    if (!name) return toast('Впиши название темы');
+    if (!name) return toast(L('Type a topic name', 'Впиши название темы'));
     const color = (pending && pending.color) || nextColor();
     const t = ensureTag(name, color);
     if (t) t.slug = draftTag.slug || translit(t.name);
@@ -1188,7 +1266,7 @@
   }
 
   barHost.addEventListener('mousedown', e => {
-    if (!e.target.closest('input')) e.preventDefault();   // не рвём выделение
+    if (!e.target.closest('input')) e.preventDefault();   // don't break the selection
   });
 
   barHost.addEventListener('click', e => {
@@ -1198,7 +1276,7 @@
       if (draftTag) draftTag.color = sw.dataset.c;
       renderBar();
       const pal = barHost.querySelector('[data-role=pal]');
-      if (pal) pal.hidden = false;      // палитра остаётся открытой, цвет видно сразу
+      if (pal) pal.hidden = false;      // the palette stays open, the color is visible at once
       return;
     }
     const b = e.target.closest('button');
@@ -1226,7 +1304,7 @@
       }
       case 'editslug': {
         draftTag = Object.assign({ name: '' }, draftTag);
-        const v = prompt('Тег темы — по нему Claude её находит', draftTag.slug || '');
+        const v = prompt(L('Topic tag — this is how Claude finds it', 'Тег темы — по нему Claude её находит'), draftTag.slug || '');
         if (v && v.trim()) draftTag.slug = slugify(v);
         return renderBar();
       }
@@ -1239,10 +1317,10 @@
     if (s) s.removeAllRanges();
   }
 
-  /* ---------------- снятие выделения по кусочку -----------------------
-   * Выделил внутри уже размеченного текста и нажал «убрать» — вырезается
-   * ровно пересечение, а не всё выделение целиком. Что осталось слева
-   * и справа, остаётся размеченным и получает свои якоря.
+  /* ---------------- removing a highlight piece by piece ---------------
+   * Select inside already-marked text and hit "remove" — exactly the overlap
+   * is cut out, not the whole highlight. Whatever is left to the left and to
+   * the right stays marked and gets its own anchors.
    */
   const MIN_PIECE = 3;
 
@@ -1264,13 +1342,13 @@
       text: a.exact,
       idx: start,
       pos: Math.round((start / total) * 1000) / 1000,
-      exp: false,          // кусок изменился — его надо выгрузить заново
+      exp: false,          // the piece changed — it has to be exported again
     });
   }
 
   function unmarkSelection() {
     if (!pending || !pending.overlap.length) return;
-    buildTextIndex();     // свежий индекс: пока панелька была открыта, страница могла измениться
+    buildTextIndex();     // fresh index: the page could have changed while the popup was open
 
     const selPos = resolveAnchor(pending.anchor);
     const selStart = selPos ? selPos.start : pending.idx;
@@ -1282,13 +1360,13 @@
 
     for (const h of DB.highlights) {
       if (h.conv !== key) { next.push(h); continue; }
-      const hit = resolveAnchor(h.anchor);   // тоже по свежему индексу, не по painted
+      const hit = resolveAnchor(h.anchor);   // on the fresh index too, not on painted
       if (!hit || hit.end <= selStart || hit.start >= selEnd) { next.push(h); continue; }
 
-      const left = selStart - hit.start;     // сколько остаётся слева
-      const right = hit.end - selEnd;        // сколько остаётся справа
+      const left = selStart - hit.start;     // how much is left on the left
+      const right = hit.end - selEnd;        // how much is left on the right
 
-      bury(h.id);          // исходный кусок в любом из исходов прекращает существовать
+      bury(h.id);          // in every outcome the original piece stops existing
       if (left < MIN_PIECE && right < MIN_PIECE) { removed++; continue; }
       if (left >= MIN_PIECE && right >= MIN_PIECE) {
         next.push(piece(h, hit.start, selStart));
@@ -1304,10 +1382,10 @@
     saveDB(); closeBar(); clearSelection(); repaint(); renderPanel();
 
     const parts = [];
-    if (removed) parts.push(`убрано целиком: ${removed}`);
-    if (trimmed) parts.push(`обрезано: ${trimmed}`);
-    if (split) parts.push(`разрезано надвое: ${split}`);
-    toast(parts.join(', ') || 'Ничего не изменилось');
+    if (removed) parts.push(`${L('removed whole', 'убрано целиком')}: ${removed}`);
+    if (trimmed) parts.push(`${L('trimmed', 'обрезано')}: ${trimmed}`);
+    if (split) parts.push(`${L('split in two', 'разрезано надвое')}: ${split}`);
+    toast(parts.join(', ') || L('Nothing changed', 'Ничего не изменилось'));
   }
 
   function applyTag(tagName) {
@@ -1326,27 +1404,28 @@
       note: '',
       anchor: pending.anchor,
       text: pending.anchor.exact,
-      // где в документе: доля прокрутки и номер символа. Из этого потом
-      // строится последовательность выделений по мере чтения.
+      // where in the document: the scroll fraction and the character number.
+      // The reading order of highlights is built from this later.
       pos: pending.pos,
       idx: pending.idx,
+      page: pdfPageOf(pending.range),
       createdAt: new Date().toISOString(),
     };
     DB.highlights.push(h);
     const dropped = prune();
     saveDB();
-    if (dropped) toast(`Буфер полон — вытеснено старых (уже в библиотеке): ${dropped}`);
+    if (dropped) toast(`${L('Buffer is full — old ones evicted (already in the library', 'Буфер полон — вытеснено старых (уже в библиотеке')}): ${dropped}`);
     if (tag) touchTag(tag.name);
     ensureColorStyles();
     closeBar(); clearSelection();
     repaint(); renderPanel();
-    if (!dropped) toast(tag ? '✓ ' + tag.name : '✓ сохранено');
+    if (!dropped) toast(tag ? '✓ ' + tag.name : L('✓ saved', '✓ сохранено'));
   }
 
   document.addEventListener('selectionchange', debounce(() => {
-    // Пока идёт диалог (создание темы, подтверждение, поиск) панельку не трогаем:
-    // фокус в поле ввода сам снимает выделение страницы, и без этой проверки
-    // окно закрывалось бы прямо под руками. Закрыть можно кликом мимо или Esc.
+    // While a dialog is up (creating a topic, confirming, searching) leave the popup
+    // alone: focus in an input drops the page selection by itself, and without this
+    // check the window would shut right under your hands. Click away or Esc to close.
     if (pending && barMode !== 'tags') return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) { closeBar(); return; }
@@ -1358,7 +1437,7 @@
   });
 
   /* ================================================================== *
-   * КЛИК ПО СУЩЕСТВУЮЩЕМУ ВЫДЕЛЕНИЮ
+   * CLICK ON AN EXISTING HIGHLIGHT
    * ================================================================== */
 
   document.addEventListener('click', e => {
@@ -1389,7 +1468,7 @@
   }
 
   /* ================================================================== *
-   * КАРТОЧКА ВЫДЕРЖКИ
+   * HIGHLIGHT CARD
    * ================================================================== */
 
   let cardId = null;
@@ -1410,10 +1489,10 @@
               style="${t.name === h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">
               <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)}</button>`).join('')}
           <button class="cm-chip ghost" data-act="new">＋</button>
-          <button class="cm-chip ghost" data-tag="" style="${!h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">без темы</button>
+          <button class="cm-chip ghost" data-tag="" style="${!h.tag ? 'outline:2px solid #fff;outline-offset:1px' : ''}">${L('no topic', 'без темы')}</button>
         </div>
         <div class="cm-styles" style="border:0;margin:0 0 9px;padding:0">
-          <button class="cm-st cm-swatch" data-act="palette" title="Цвет выделения">
+          <button class="cm-st cm-swatch" data-act="palette" title="${L('Highlight color', 'Цвет выделения')}">
             <span style="background:${safeColor(h.color)}"></span></button>
           <span class="cm-sep"></span>
           ${FORMATS.map(f => `<button class="cm-st ${(h.fmt || []).includes(f.id) ? 'on' : ''}" data-fmt="${f.id}" title="${f.label}">${f.html}</button>`).join('')}
@@ -1421,13 +1500,13 @@
         <div class="cm-pal" data-role="pal" hidden style="margin-bottom:9px">
           ${PALETTE.map(c => `<i data-c="${c}" style="background:${c}" class="${c === h.color ? 'on' : ''}"></i>`).join('')}
         </div>
-        <textarea placeholder="Заметка: зачем это, что с этим делать">${esc(h.note || '')}</textarea>
+        <textarea placeholder="${L('Note: why this, what to do with it', 'Заметка: зачем это, что с этим делать')}">${esc(h.note || '')}</textarea>
         <div class="row">
-          <button class="cm-chip" data-act="save">Сохранить</button>
-          <button class="cm-chip" data-act="copy">Копировать</button>
-          <button class="cm-chip" data-act="src">К источнику ↗</button>
+          <button class="cm-chip" data-act="save">${L('Save', 'Сохранить')}</button>
+          <button class="cm-chip" data-act="copy">${L('Copy', 'Копировать')}</button>
+          <button class="cm-chip" data-act="src">${L('To the source', 'К источнику')} ↗</button>
           <span class="grow"></span>
-          <button class="cm-chip danger" data-act="del">Убрать выделение</button>
+          <button class="cm-chip danger" data-act="del">${L('Remove highlight', 'Убрать выделение')}</button>
         </div>
       </div>`;
 
@@ -1475,7 +1554,7 @@
       }
       switch (b.dataset.act) {
         case 'new': {
-          const name = prompt('Название новой темы');
+          const name = prompt(L('New topic name', 'Название новой темы'));
           if (name && name.trim()) {
             const t = ensureTag(name.trim());
             h.note = ta.value;
@@ -1487,7 +1566,7 @@
         }
         case 'save': return saveCard();
         case 'copy':
-          navigator.clipboard.writeText(asMarkdown([h])).then(() => toast('Скопировано'), () => toast('Не вышло скопировать'));
+          navigator.clipboard.writeText(asMarkdown([h])).then(() => toast(L('Copied', 'Скопировано')), () => toast(L("Couldn't copy", 'Не вышло скопировать')));
           return;
         case 'src':
           window.open(fragmentUrl(h), '_blank', 'noopener');
@@ -1496,14 +1575,14 @@
           bury(id);
           DB.highlights = DB.highlights.filter(x => x.id !== id);
           saveDB(); closeCard(); repaint(); renderPanel();
-          return toast('Выделение убрано');
+          return toast(L('Highlight removed', 'Выделение убрано'));
       }
     });
 
     function saveCard() {
       h.note = ta.value;
       saveDB(); closeCard(); repaint(); renderPanel();
-      toast('Сохранено');
+      toast(L('Saved', 'Сохранено'));
     }
 
     ta.focus();
@@ -1520,11 +1599,11 @@
   }
 
   /* ================================================================== *
-   * БОКОВАЯ ПАНЕЛЬ
+   * SIDE PANEL
    * ================================================================== */
 
-  /* Фильтр тем такой же, как в дашборде: клик переключает,
-     галочка закрепляет, закреплённые складываются. */
+  /* The topic filter works like the dashboard's: a click toggles,
+     the checkbox pins, and pinned ones add up. */
   const panel = { open: false, q: '', current: null, pinned: new Set(), scope: 'all',
                   menu: false, kill: null };
 
@@ -1557,7 +1636,7 @@
   function panelListHtml(list, key) {
     const groups = new Map();
     for (const h of list) {
-      const g = h.conv === key ? '📍 эта страница' : (h.title || h.conv);
+      const g = h.conv === key ? L('📍 this page', '📍 эта страница') : (h.title || h.conv);
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(h);
     }
@@ -1570,25 +1649,26 @@
                 <div class="m">
                   ${h.tag ? `<span style="color:${safeColor(h.color)}">#${esc(h.tag)}</span>` : ''}
                   <span>${esc(fmtDate(h.createdAt))}</span>
-                  ${h.conv === key ? `<button data-goto="${esc(h.id)}">к месту</button>` : ''}
-                  <a href="${esc(fragmentUrl(h))}" target="_blank" rel="noopener" title="Откроет источник и прокрутит ровно к этому месту">источник ↗</a>
-                  <button data-edit="${esc(h.id)}">заметка</button>
-                  <button data-copy="${esc(h.id)}">копия</button>
-                  <button data-del="${esc(h.id)}">убрать</button>
+                  ${pageOf(h) ? `<span>${esc(pageLabel(h))}</span>` : ''}
+                  ${h.conv === key ? `<button data-goto="${esc(h.id)}">${L('to the spot', 'к месту')}</button>` : ''}
+                  <a href="${esc(fragmentUrl(h))}" target="_blank" rel="noopener" title="${L('Opens the source and scrolls exactly to this spot">source', 'Откроет источник и прокрутит ровно к этому месту">источник')} ↗</a>
+                  <button data-edit="${esc(h.id)}">${L('note', 'заметка')}</button>
+                  <button data-copy="${esc(h.id)}">${L('copy', 'копия')}</button>
+                  <button data-del="${esc(h.id)}">${L('remove', 'убрать')}</button>
                 </div>
               </div>`).join('')}
-          `).join('') || '<div style="color:#6e7078;padding:22px 4px">Пока пусто. Выдели текст на любой странице — появится маркер.</div>';
+          `).join('') || L('<div style="color:#6e7078;padding:22px 4px">Nothing here yet. Select text on any page and the marker shows up.</div>', '<div style="color:#6e7078;padding:22px 4px">Пока пусто. Выдели текст на любой странице — появится маркер.</div>');
   }
 
-  /* Поиск обновляет только список: пересборка всей панели убивала бы фокус
-     и каретку в поле ввода на каждой паузе набора. */
+  /* Search refreshes only the list: rebuilding the whole panel would kill focus
+     and the caret in the input on every pause in typing. */
   function refreshPanelList() {
     const listEl = panelHost.querySelector('.cm-list');
     if (!listEl) return renderPanel();
     const list = visible();
     listEl.innerHTML = panelListHtml(list, pageKey());
     const h2 = panelHost.querySelector('.cm-panel header h2');
-    if (h2) h2.textContent = `Выдержки · ${list.length}`;
+    if (h2) h2.textContent = `${L('Highlights', 'Выдержки')} · ${list.length}`;
   }
 
   function renderPanel() {
@@ -1599,10 +1679,10 @@
 
     if (!panel.open) { panelHost.innerHTML = ''; return; }
 
-    // пока человек печатает в поиске, полную пересборку не делаем —
-    // она пересоздала бы input и выбросила фокус с кареткой
+    // while someone is typing in the search box we skip the full rebuild —
+    // it would recreate the input and throw focus and the caret away
     const qEl = panelHost.querySelector('[data-role=q]');
-    if (qEl && document.activeElement === qEl) return refreshPanelList();
+    if (qEl && shadow.activeElement === qEl) return refreshPanelList();
 
     const list = visible();
     const key = pageKey();
@@ -1612,62 +1692,63 @@
     panelHost.innerHTML = `
       <aside class="cm-panel">
         <header>
-          <h2>Выдержки · ${list.length}</h2>
+          <h2>${L('Highlights', 'Выдержки')} · ${list.length}</h2>
           <button class="cm-x" data-act="close">✕</button>
         </header>
         <div class="cm-tools">
-          <input type="text" placeholder="Поиск по тексту, заметкам, страницам" value="${esc(panel.q)}" data-role="q">
+          <input type="text" placeholder="${L('Search text, notes, pages', 'Поиск по тексту, заметкам, страницам')}" value="${esc(panel.q)}" data-role="q">
           <div class="cm-filters">
-            <button class="cm-f ${panel.scope === 'all' ? 'on' : ''}" data-scope="all">Везде</button>
-            <button class="cm-f ${panel.scope === 'page' ? 'on' : ''}" data-scope="page">Эта страница</button>
-            <button class="cm-f ${panelTags().size ? '' : 'on'}" data-act="allTags">Все темы</button>
+            <button class="cm-f ${panel.scope === 'all' ? 'on' : ''}" data-scope="all">${L('Everywhere', 'Везде')}</button>
+            <button class="cm-f ${panel.scope === 'page' ? 'on' : ''}" data-scope="page">${L('This page', 'Эта страница')}</button>
+            <button class="cm-f ${panelTags().size ? '' : 'on'}" data-act="allTags">${L('All topics', 'Все темы')}</button>
           </div>
           <div class="cm-filters">
             <button class="cm-f ${panelTags().has('') ? 'on' : ''}" data-tag="">
-              <i class="dot" style="background:${NO_TAG_COLOR}"></i>Выделить
+              <i class="dot" style="background:${NO_TAG_COLOR}"></i>${L('Highlight', 'Выделить')}
               <span class="cm-box ${panel.pinned.has('') ? 'pin' : ''}" data-pin="">✓</span></button>
             ${recentTags().slice(0, 5).map(t => `<button class="cm-f ${panelTags().has(t.name) ? 'on' : ''}" data-tag="${esc(t.name)}">
                 <i class="dot" style="background:${safeColor(t.color)}"></i>${esc(t.name)} ${counts.get(t.name) || 0}
-                ${t.doc ? `<span class="docmark" title="По теме ведётся документ">${DOC_SVG}</span>` : ''}
+                ${t.doc ? `<span class="docmark" title="${L('A document is kept for this topic', 'По теме ведётся документ')}">${DOC_SVG}</span>` : ''}
                 <span class="cm-box ${panel.pinned.has(t.name) ? 'pin' : ''}" data-pin="${esc(t.name)}">✓</span></button>`).join('')}
-            ${recentTags().length ? `<button class="cm-f" data-act="menu" title="Все темы и документы" style="font-size:15px;letter-spacing:1px">⋯</button>` : ''}
+            ${recentTags().length ? `<button class="cm-f" data-act="menu" title="${L('All topics and documents', 'Все темы и документы')}" style="font-size:15px;letter-spacing:1px">⋯</button>` : ''}
           </div>
           ${panel.menu ? `<div class="cm-rows">
             ${recentTags().map(t => panel.kill === t.name ? `
-              <div class="cm-row kill" title="Удалить тему «${esc(t.name)}»">
+              <div class="cm-row kill" title="${L('Delete topic “', 'Удалить тему «')}${esc(t.name)}${L('”', '»')}">
                 <span class="nm">«${esc(t.name)}»</span>
-                <button class="cm-mini" data-killtag="${esc(t.name)}">убрать тему</button>
-                ${counts.get(t.name) ? `<button class="cm-mini danger" data-killall="${esc(t.name)}">и ${counts.get(t.name)} шт.</button>` : ''}
+                <button class="cm-mini" data-killtag="${esc(t.name)}">${L('remove topic', 'убрать тему')}</button>
+                ${counts.get(t.name) ? `<button class="cm-mini danger" data-killall="${esc(t.name)}">${L('and its', 'и')} ${counts.get(t.name)}${L('', ' шт.')}</button>` : ''}
                 <button class="cm-mini ghost" data-act="killno">✕</button>
               </div>` : `
               <div class="cm-row" data-tag="${esc(t.name)}">
                 <i class="dot" style="background:${safeColor(t.color)}"></i>
                 <span class="nm">${esc(t.name)}</span><span class="ct">${counts.get(t.name) || 0}</span>
                 <button class="cm-doc ${t.doc ? 'on' : ''}" data-doc="${esc(t.name)}"
-                        title="${t.doc ? 'Документ по теме ведётся — выключить' : 'Вести документ по этой теме'}">${DOC_SVG}</button>
-                <button class="cm-trash" data-trash="${esc(t.name)}" title="Удалить тему">${TRASH_SVG}</button>
+                        title="${t.doc ? L('A document is kept for this topic — turn it off', 'Документ по теме ведётся — выключить') : L('Keep a document for this topic', 'Вести документ по этой теме')}">${DOC_SVG}</button>
+                <button class="cm-trash" data-trash="${esc(t.name)}" title="${L('Delete topic', 'Удалить тему')}">${TRASH_SVG}</button>
                 <span class="cm-box ${panel.pinned.has(t.name) ? 'pin' : ''}" data-pin="${esc(t.name)}">✓</span>
               </div>`).join('')}
           </div>
-          <div class="cm-hint">${DOC_SVG} — живой .docx в папке «06 Документы» &nbsp;·&nbsp; ${TRASH_SVG} — удалить тему</div>` : ''}
+          <div class="cm-hint">${DOC_SVG} — ${L('a live .docx in the “06 Documents” folder', 'живой .docx в папке «06 Документы»')} &nbsp;·&nbsp; ${TRASH_SVG} — ${L('delete topic', 'удалить тему')}</div>` : ''}
         </div>
         <div class="cm-list">${panelListHtml(list, key)}</div>
-        ${pendingExport > 0 ? `<button class="cm-note-line as-btn" data-act="dl-json">${pendingExport} шт. ещё не уехало — выгрузить сейчас</button>` : ''}
-        ${!SHARED ? `<div class="cm-note-line">Менеджер скриптов не даёт общее хранилище — база отдельная для каждого сайта. Выгружай почаще.</div>` : ''}
+        ${pendingExport > 0 ? `<button class="cm-note-line as-btn" data-act="dl-json">${pendingExport} ${L('haven\'t left yet — export now', 'шт. ещё не уехало — выгрузить сейчас')}</button>` : ''}
+        ${!SHARED ? `<div class="cm-note-line">${L('The script manager gives no shared storage — the database is separate for each site. Export more often', 'Менеджер скриптов не даёт общее хранилище — база отдельная для каждого сайта. Выгружай почаще')}.</div>` : ''}
         <div class="cm-actions">
-          <button class="primary" data-act="dl-json">Выгрузить в библиотеку</button>
-          <button data-act="paste">В поле ввода ${list.length ? '· ' + list.length : ''}</button>
-          <button data-act="md">Копировать MD</button>
-          <button data-act="dl-md">Скачать .md</button>
-          <button data-act="import">Импорт</button>
-          <button data-act="limit">Буфер ${total}/${SET.limit || 10000}</button>
-          <button data-act="fab">${SET.showFab ? 'Скрыть кнопку' : 'Показать кнопку'}</button>
+          <button class="primary" data-act="dl-json">${L('Export to library', 'Выгрузить в библиотеку')}</button>
+          <button data-act="paste">${L('Into the input', 'В поле ввода')} ${list.length ? '· ' + list.length : ''}</button>
+          <button data-act="md">${L('Copy', 'Копировать')} MD</button>
+          <button data-act="dl-md">${L('Download', 'Скачать')} .md</button>
+          <button data-act="import">${L('Import', 'Импорт')}</button>
+          <button data-act="limit">${L('Buffer', 'Буфер')} ${total}/${SET.limit || 10000}</button>
+          <button data-act="lang">${L('Русский', 'English')}</button>
+          <button data-act="fab">${SET.showFab ? L('Hide the button', 'Скрыть кнопку') : L('Show the button', 'Показать кнопку')}</button>
         </div>
       </aside>`;
 
     const el = panelHost.querySelector('.cm-panel');
     const q = el.querySelector('[data-role=q]');
-    q.addEventListener('input', debounce(ev => { panel.q = ev.target.value; refreshPanelList(); }, 150));
+    q.addEventListener('input', debounce(() => { panel.q = q.value; refreshPanelList(); }, 150));
     q.addEventListener('keydown', ev => ev.stopPropagation());
 
     el.addEventListener('click', ev => {
@@ -1693,7 +1774,7 @@
         panel.kill = null;
         removeTag(name, false);
         renderPanel();
-        return toast(n ? `Тема «${name}» удалена, ${n} шт. без темы` : `Тема «${name}» удалена`);
+        return toast(n ? `${L('Topic “', 'Тема «')}${name}${L('” deleted', '» удалена')}, ${n} ${L('left with no topic', 'шт. без темы')}` : `${L('Topic “', 'Тема «')}${name}${L('” deleted', '» удалена')}`);
       }
       const killAll = ev.target.closest('[data-killall]');
       if (killAll) {
@@ -1703,7 +1784,7 @@
         panel.kill = null;
         removeTag(name, true);
         renderPanel();
-        return toast(`Тема «${name}» и ${n} выдержек удалены`);
+        return toast(`${L('Topic “', 'Тема «')}${name}${L('” and', '» и')} ${n} ${L('highlights deleted', 'выдержек удалены')}`);
       }
       const docBtn = ev.target.closest('[data-doc]');
       if (docBtn) {
@@ -1711,8 +1792,8 @@
         const name = docBtn.dataset.doc;
         const on = toggleTagDoc(name);
         renderPanel();
-        return toast(on ? `Документ по теме «${name}» соберётся при следующей выгрузке`
-                        : `Документ по теме «${name}» больше не ведётся`);
+        return toast(on ? `${L('The document for “', 'Документ по теме «')}${name}${L('” will be built on the next export', '» соберётся при следующей выгрузке')}`
+                        : `${L('The document for “', 'Документ по теме «')}${name}${L('” is no longer kept', '» больше не ведётся')}`);
       }
       const b = ev.target.closest('button') || ev.target.closest('.cm-row');
       if (!b) return;
@@ -1731,39 +1812,43 @@
       }
       if (b.dataset.copy) {
         const h = DB.highlights.find(x => x.id === b.dataset.copy);
-        return navigator.clipboard.writeText(asMarkdown([h])).then(() => toast('Скопировано'), () => {});
+        return navigator.clipboard.writeText(asMarkdown([h])).then(() => toast(L('Copied', 'Скопировано')), () => {});
       }
       if (b.dataset.del) {
         bury(b.dataset.del);
         DB.highlights = DB.highlights.filter(x => x.id !== b.dataset.del);
         saveDB(); repaint(); renderPanel();
-        return toast('Убрано');
+        return toast(L('Removed', 'Убрано'));
       }
       switch (b.dataset.act) {
         case 'close': return togglePanel(false);
         case 'allTags': panel.current = null; panel.pinned.clear(); panel.menu = false; return renderPanel();
         case 'menu': panel.menu = !panel.menu; panel.kill = null; return renderPanel();
         case 'killno': panel.kill = null; return renderPanel();
-        case 'md': return navigator.clipboard.writeText(asMarkdown(visible())).then(() => toast('Markdown в буфере'), () => {});
+        case 'md': return navigator.clipboard.writeText(asMarkdown(visible())).then(() => toast(L('Markdown is in the clipboard', 'Markdown в буфере')), () => {});
         case 'dl-md': return download('highlights.md', asMarkdown(visible()), 'text/markdown');
         case 'dl-json': {
           exportLibrary();
-          return toast('Выгружено — файл сам уедет в библиотеку');
+          return toast(L('Exported — the file finds its own way to the library', 'Выгружено — файл сам уедет в библиотеку'));
         }
         case 'paste': {
           const list = visible();
-          if (!list.length) return toast('Нечего вставлять');
+          if (!list.length) return toast(L('Nothing to paste', 'Нечего вставлять'));
           const md = asMarkdown(list);
-          if (md.length > 60000) return toast('Слишком много — сузь фильтр');
+          if (md.length > 60000) return toast(L('Too much — narrow the filter', 'Слишком много — сузь фильтр'));
           return insertIntoComposer(md, list.length);
         }
         case 'limit': {
-          const v = prompt('Сколько выдержек держать в браузере?\n\nСтарые сверх лимита вытесняются, но только те, что уже уехали в библиотеку.', String(SET.limit || 10000));
+          const v = prompt(L('How many highlights should the browser keep?\n\nOld ones over the limit get evicted, but only those already sent to the library.', 'Сколько выдержек держать в браузере?\n\nСтарые сверх лимита вытесняются, но только те, что уже уехали в библиотеку.'), String(SET.limit || 10000));
           const n = parseInt(v, 10);
           if (n >= 100) { SET.limit = n; saveSet(); prune(); saveDB(); repaint(); renderPanel(); }
           return;
         }
         case 'import': return importJson();
+        case 'lang':
+          LANG = SET.lang = LANG === 'ru' ? 'en' : 'ru';
+          saveSet(); applyLang();
+          return renderPanel();
         case 'fab': SET.showFab = !SET.showFab; saveSet(); return renderPanel();
       }
     });
@@ -1772,7 +1857,7 @@
   function goTo(id) {
     repaint();
     const p = painted.find(x => x.id === id);
-    if (!p) return toast('Не нашёл это место — возможно, страница ещё не прогрузилась');
+    if (!p) return toast(L("Couldn't find this spot — the page may not have loaded yet", 'Не нашёл это место — возможно, страница ещё не прогрузилась'));
     const rect = p.range.getBoundingClientRect();
     window.scrollBy({ top: rect.top - window.innerHeight / 3, behavior: 'smooth' });
     if (HAS_API) {
@@ -1782,10 +1867,10 @@
   }
 
   /* ================================================================== *
-   * ЭКСПОРТ
+   * EXPORT
    * ================================================================== */
 
-  /** Как выдержка выглядит в тексте: цитата в ёлочках и курсивом, стили — разметкой. */
+  /** How a highlight looks in text: a quote in guillemets and italics, styles as markup. */
   function styledText(h) {
     let t = (h.text || '').trim();
     const f = h.fmt || [];
@@ -1808,40 +1893,40 @@
       out += `\n## ${f.title}\n${f.url ? `[${f.url}](${f.url})\n` : ''}\n`;
       for (const h of items.slice().reverse()) {
         out += `> ${styledText(h).replace(/\n/g, '\n> ')}\n\n`;
-        out += `${h.tag ? '`#' + (h.slug || h.tag) + '`' : '`без темы`'} · ${fmtDate(h.createdAt)}\n`;
-        if (h.note) out += `\n**Заметка:** ${h.note}\n`;
+        out += `${h.tag ? '`#' + (h.slug || h.tag) + '`' : L('`no topic`', '`без темы`')} · ${fmtDate(h.createdAt)}${pageOf(h) ? ' · ' + pageLabel(h) : ''}\n`;
+        if (h.note) out += `\n**${L('Note', 'Заметка')}:** ${h.note}\n`;
         const fu = fragmentUrl(h);
-        if (fu) out += `\n[к месту в источнике](${fu})\n`;
+        if (fu) out += `\n[${L('to the spot in the source', 'к месту в источнике')}](${fu})\n`;
         out += '\n---\n\n';
       }
     }
     return out.trim() + '\n';
   }
 
-  /* ---------------- мост в любую нейросеть ----------------------------
-   * MCP работает только там, где его встроили. А поле ввода есть везде:
-   * ChatGPT, Gemini, Perplexity, что угодно. Поэтому подборку по теме
-   * можно просто положить в композер той страницы, где ты сейчас стоишь.
+  /* ---------------- bridge into any neural net ------------------------
+   * MCP only works where somebody built it in. An input field, though, is
+   * everywhere: ChatGPT, Gemini, Perplexity, whatever. So a topic selection
+   * can just be dropped into the composer of the page you're standing on.
    */
   function findComposer() {
     const cands = [...document.querySelectorAll('[contenteditable="true"], textarea')]
       .filter(el => {
         if (el.closest('#cm-root')) return false;
-        // offsetParent тут не годится: у fixed-элементов он null, а поле ввода
-        // в чатах почти всегда именно fixed
+        // offsetParent is no good here: it's null on fixed elements, and the
+        // input field in chats is almost always fixed
         if (!el.getClientRects().length) return false;
         const r = el.getBoundingClientRect();
         return r.width > 180 && r.height > 18;
       });
     if (!cands.length) return null;
-    // самый нижний на экране — обычно это и есть поле ввода
+    // the lowest one on screen — usually that's the input field
     return cands.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
   }
 
   function insertIntoComposer(text, count) {
     const box = findComposer();
     if (!box) {
-      navigator.clipboard.writeText(text).then(() => toast('Поля ввода нет — подборка в буфере обмена'), () => {});
+      navigator.clipboard.writeText(text).then(() => toast(L('No input field — the selection is in the clipboard', 'Поля ввода нет — подборка в буфере обмена')), () => {});
       return;
     }
     box.focus();
@@ -1850,11 +1935,11 @@
       const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
       setter.call(box, box.value + (box.value ? '\n\n' : '') + text);
       box.dispatchEvent(new Event('input', { bubbles: true }));
-      toast(`Вставлено выдержек: ${count}`);
+      toast(`${L('Highlights pasted', 'Вставлено выдержек')}: ${count}`);
       return;
     }
 
-    // contenteditable: ставим каретку в конец, иначе вставлять некуда
+    // contenteditable: put the caret at the end, otherwise there's nowhere to insert
     const before = box.textContent || '';
     try {
       const sel = window.getSelection();
@@ -1864,24 +1949,24 @@
       sel.removeAllRanges();
       sel.addRange(r);
       document.execCommand('insertText', false, (before ? '\n\n' : '') + text);
-    } catch { /* ниже подстрахуемся */ }
+    } catch { /* we hedge below */ }
 
     if ((box.textContent || '') === before) {
-      // редактор не принял команду — кладём узлами и сообщаем ему об изменении
+      // the editor refused the command — insert nodes and tell it about the change
       try {
         for (const line of ((before ? '\n\n' : '') + text).split('\n')) {
           box.appendChild(document.createTextNode(line));
           box.appendChild(document.createElement('br'));
         }
         box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-      } catch { /* совсем никак */ }
+      } catch { /* no luck at all */ }
     }
 
     if ((box.textContent || '') === before) {
-      navigator.clipboard.writeText(text).then(() => toast('Редактор не принял вставку — подборка в буфере обмена'), () => {});
+      navigator.clipboard.writeText(text).then(() => toast(L('The editor refused the paste — the selection is in the clipboard', 'Редактор не принял вставку — подборка в буфере обмена')), () => {});
       return;
     }
-    toast(`Вставлено выдержек: ${count}`);
+    toast(`${L('Highlights pasted', 'Вставлено выдержек')}: ${count}`);
   }
 
   const unexported = () => DB.highlights.filter(h => !h.exp).length;
@@ -1896,32 +1981,32 @@
         deleted: Object.keys(DB.deleted || {}),
       }, null, 2),
       'application/json');
-    // всё, что уехало, помечаем — только такие потом можно вытеснять
+    // mark everything that left — only those can be evicted later
     for (const h of DB.highlights) h.exp = true;
     SET.lastExportCount = DB.highlights.length;
     SET.lastAutoExport = Date.now();
     saveDB(); saveSet(); renderPanel();
   }
 
-  /* Автовыгрузка: раз в 10 минут, только если есть невыгруженное.
-     Метка времени лежит в общих настройках, так что несколько вкладок не будут
-     качать хором; а даже если две совпадут — слияние в библиотеке идемпотентно. */
+  /* Auto-export: once every 10 minutes, and only if something is un-exported.
+     The timestamp lives in shared settings, so several tabs won't download in
+     chorus; and even if two collide — merging in the library is idempotent. */
   const AUTO_EXPORT_MS = 10 * 60 * 1000;
 
   function autoExportTick() {
     if (document.hidden) return;
     if (!unexported()) return;
-    SET = Object.assign(SET, store.read(K.settings, {}));   // свежая метка от других вкладок
+    SET = Object.assign(SET, store.read(K.settings, {}));   // fresh timestamp from the other tabs
     if (Date.now() - (SET.lastAutoExport || 0) < AUTO_EXPORT_MS - 15000) return;
     exportLibrary();
-    toast('Автовыгрузка в библиотеку');
+    toast(L('Auto-export to the library', 'Автовыгрузка в библиотеку'));
   }
 
   function download(name, content, type) {
     const url = URL.createObjectURL(new Blob([content], { type }));
     const a = document.createElement('a');
     a.href = url; a.download = name;
-    document.body.appendChild(a); a.click(); a.remove();
+    a.click();               // never attached: the page could fetch the file by this link
     setTimeout(() => URL.revokeObjectURL(url), 3000);
   }
 
@@ -1942,8 +2027,8 @@
             if (h && h.id && !have.has(h.id)) { DB.highlights.push(h); added++; }
           }
           saveDB(); ensureColorStyles(); repaint(); renderPanel();
-          toast(`Добавлено: ${added}`);
-        } catch { toast('Файл не разобрался'); }
+          toast(`${L('Added', 'Добавлено')}: ${added}`);
+        } catch { toast(L("Couldn't parse the file", 'Файл не разобрался')); }
       };
       r.readAsText(f);
     };
@@ -1951,14 +2036,14 @@
   }
 
   /* ================================================================== *
-   * КЛАВИАТУРА
+   * KEYBOARD
    * ================================================================== */
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') { closeBar(); closeCard(); return; }
 
-    /* Панелька открыта и ты просто начал печатать — значит ищешь тему.
-       Кнопки при этом никуда не делись: мышь и клавиатура работают вместе. */
+    /* The popup is open and you just start typing — that means you're after a
+       topic. The buttons haven't gone anywhere: mouse and keyboard work together. */
     if (pending && barMode === 'tags' && !e.altKey && !e.metaKey && !e.ctrlKey &&
         e.key.length === 1 && /\p{L}/u.test(e.key) &&
         !(e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]'))) {
@@ -1971,8 +2056,8 @@
 
     if (!e.altKey || e.metaKey || e.ctrlKey) return;
 
-    // на маке Alt+буква даёт спецсимвол («˙»), поэтому смотрим на физическую
-    // клавишу e.code, а e.key оставляем как запасной путь
+    // on a Mac Alt+letter gives a special character (“˙”), so we look at the
+    // physical key e.code and keep e.key as a fallback
     if (e.code === 'KeyH' || e.key.toLowerCase() === 'h') { e.preventDefault(); return togglePanel(); }
 
     const n = /^Digit[1-9]$/.test(e.code) ? +e.code.slice(5) : parseInt(e.key, 10);
@@ -1987,7 +2072,7 @@
   });
 
   /* ================================================================== *
-   * НАБЛЮДЕНИЕ ЗА СТРАНИЦЕЙ
+   * WATCHING THE PAGE
    * ================================================================== */
 
   function watch() {
@@ -1997,26 +2082,26 @@
       keepShellAlive();
     }, 800);
 
-    /* characterData сознательно не слушаем: пока Claude печатает ответ,
-       он срабатывает тысячи раз в секунду. Достаточно появления и исчезновения
-       узлов, а перерисовку откладываем до момента, когда браузер свободен. */
+    /* We deliberately don't listen to characterData: while Claude is typing an
+       answer it fires thousands of times a second. Nodes appearing and vanishing
+       is enough, and we defer the repaint until the browser is free. */
     new MutationObserver(muts => {
       for (const m of muts) {
         const t = m.target;
         if (t && t.closest && t.closest('#cm-root')) continue;
-        if (pending) return;                 // идёт выбор темы — не мешаем
+        if (pending) return;                 // a topic is being picked — stay out of the way
         return repaintSoon();
       }
     }).observe(document.body, { childList: true, subtree: true });
   }
 
   /* ================================================================== *
-   * СИНХРОНИЗАЦИЯ МЕЖДУ ВКЛАДКАМИ
+   * SYNC BETWEEN TABS
    * ================================================================== *
-   * Каждая вкладка держит базу в памяти. Без этого блока вкладка, открытая
-   * до изменения тем, жила бы со старым списком — и при первом же сохранении
-   * записывала бы его обратно, воскрешая удалённое. Поэтому: слушаем чужие
-   * записи в общее хранилище, а на возврат во вкладку перечитываем базу.
+   * Every tab keeps the database in memory. Without this block a tab opened
+   * before the topics changed would live with the old list — and on its very
+   * first save would write it back, resurrecting what was deleted. So: we listen
+   * for other tabs' writes to shared storage, and re-read the base on refocus.
    */
 
   let sharedSig = null;
@@ -2038,19 +2123,18 @@
         const d = JSON.parse(rawDb);
         if (d && Array.isArray(d.highlights)) DB = d;
       }
-      try { localStorage.setItem(K.tags, rawTags || ''); localStorage.setItem(K.db, rawDb || ''); } catch {}
       ensureColorStyles();
       repaint();
       renderPanel();
-      if (pending) renderBar();     // панелька открыта — обновим и её список тем
-    } catch { /* чужая запись битая — переживём до следующей */ }
+      if (pending) renderBar();     // the popup is open — refresh its topic list too
+    } catch { /* someone's write is broken — we'll live until the next one */ }
   }
 
   function watchShared() {
     if (!GM_SYNC) return;
     sharedSig = (GM_getValue(K.tags, null) || '') + '\u0000' + (GM_getValue(K.db, null) || '');
 
-    // мгновенно: другая вкладка записала — эта узнала
+    // instant: another tab wrote, this one found out
     if (typeof GM_addValueChangeListener === 'function') {
       try {
         for (const key of [K.tags, K.db]) {
@@ -2058,29 +2142,38 @@
             if (remote) refreshFromShared();
           });
         }
-      } catch { /* нет поддержки — остаётся фокус */ }
+      } catch { /* no support — focus is what's left */ }
     }
 
-    // запасной путь: вернулся во вкладку — перечитали
+    // fallback: came back to the tab, re-read it
     const wake = debounce(refreshFromShared, 200);
     window.addEventListener('focus', wake);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
   }
 
   /* ================================================================== *
-   * СТАРТ
+   * START
    * ================================================================== */
 
-  function boot() {
+  async function boot() {
     if (!document.body) return setTimeout(boot, 300);
+    if (document.getElementById('cm-root')) {
+      return console.warn('[ChatMarker] another copy is already running on this page. Keep one of them in the script manager.');
+    }
 
+    try { await loadAll(); }
+    catch (e) { return console.error('[ChatMarker] could not read the storage, not starting so nothing gets overwritten:', e); }
+
+    const fresh = !DB;
     DB = DB || { highlights: [] };
     TAGS = TAGS || { list: [] };
     if (!Array.isArray(DB.highlights)) DB = { highlights: [] };
     if (!Array.isArray(TAGS.list)) TAGS = { list: [] };
 
-    const migrated = migrate();
+    const migrated = migrate(fresh);
     upgradeFormats();
+    if (rescued) { saveDB(); saveTags(); }      // before the wipe below, never after
+    wipePageCopies();
 
     mount();
     panel.open = !!SET.panelOpen;
@@ -2090,19 +2183,9 @@
     watchShared();
     setInterval(autoExportTick, 60 * 1000);
 
-    if (migrated) toast(`Перенесено из старой базы: ${DB.highlights.length}`);
-    if (!HAS_API) console.warn('[ChatMarker] нет CSS Custom Highlight API — нужен Chrome 105+ или Safari 17.2+');
-    console.log('[ChatMarker] 1.2.0 ·', SHARED ? 'общая база на все сайты' : 'база на каждый сайт своя');
-
-    // Safari: GM-хранилище только асинхронное, поднимаем базу вдогонку
-    if (GM_ASYNC && !DB.highlights.length) {
-      store.pullAsync(K.db).then(d => {
-        if (d && Array.isArray(d.highlights) && d.highlights.length) {
-          DB = d;
-          store.pullAsync(K.tags).then(t => { if (t) TAGS = t; ensureColorStyles(); repaint(); renderPanel(); });
-        }
-      });
-    }
+    if (migrated) toast(`${L('Migrated from the old database', 'Перенесено из старой базы')}: ${DB.highlights.length}`);
+    if (!HAS_API) console.warn('[ChatMarker] no CSS Custom Highlight API: needs Chrome 105+ or Safari 17.2+');
+    console.log('[ChatMarker] 2.0.0 ·', SHARED ? 'one shared database for all sites' : 'a separate database per site');
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

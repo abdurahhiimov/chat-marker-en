@@ -66,11 +66,19 @@ Nothing happened? Go back to step 1.2, that's nearly always what it is.
 | | |
 |---|---|
 | select with the mouse | the popup appears |
-| `Alt+1` … `Alt+4` | color straight away, no popup |
+| `Alt+1` … `Alt+9` | straight into one of your recent topics |
 | `Alt+H` | the side panel with everything you've collected |
 | click a highlight | note, topic, remove |
 
-A topic goes in the note behind a hash: "worth checking #hiring". One highlight can land in several topics.
+A new topic is the **＋** in the popup.
+
+### 1.6. PDFs
+
+Install the second script the same way:
+
+**https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/chat-marker-pdf.user.js**
+
+Open a PDF in Chrome and a yellow button appears, **Highlight in this PDF**. Press it and highlight as usual. For PDFs on your disk, also turn on **Allow access to file URLs** in the same place as step 1.2.
 
 ---
 
@@ -84,7 +92,7 @@ Open the link → right-click on the page → **Save as** → put it somewhere l
 
 **https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/Highlights%20Viewer.html**
 
-One file, 30 kilobytes, everything it needs is inside.
+One file, everything it needs is inside.
 
 ### 2.2. Export what you've collected
 
@@ -108,7 +116,7 @@ Got exports from two computers? Drop both files in at once and they merge.
 
 This one needs the terminal, but for exactly one command.
 
-What appears: a folder where exports arrive on their own and get filed by topic, page and date. Plus an index, a spreadsheet for Google Sheets and a dashboard.
+What appears: a folder where exports arrive on their own and get filed by topic, page and date. Plus an index, a spreadsheet and a dashboard.
 
 ### 3.1. One command
 
@@ -127,7 +135,7 @@ No password. The installer says what it's doing at every step.
 
 **Python.** If the Mac already has one and it's recent enough, that one gets used. If not, it downloads its own into `~/.chatmarker`, which affects nothing in the system and gets deleted along with it. You don't need to install anything separately.
 
-**Google Drive.** If you have it, the library goes there and is reachable from your phone and other computers. If not, it goes into Documents, which is also fine. Install Drive later and just run the installer again, the library moves.
+**The library.** An ordinary folder, `AI Highlights`, right in your home folder. If an older version kept it in a cloud folder, that one stays where it was, and the installer prints the command to go on using it.
 
 **Claude Desktop.** If you have it, it gets connected (see part 4). If not, that step is skipped.
 
@@ -137,17 +145,13 @@ No password. The installer says what it's doing at every step.
 
 You highlight in the browser as usual. Every few days you press **Export to library**, or you press nothing and the script exports on its own every ten minutes when there's something to send.
 
-The file lands in Downloads, the background agent picks it up, moves it into the library, backs up the previous version and rebuilds everything. About five seconds.
+The file lands in Downloads. While Claude Desktop (or another connected AI app) is open, the library picks it up every ten minutes and before every question. No AI app? Double-click **Refresh library** in the Documents/Chat Marker folder.
 
 Start with `Index.md`. The dashboard is `Dashboard.html`, double-click it.
 
-### 3.4. Access to Downloads (optional)
+### 3.4. Access to Downloads
 
-macOS won't let background programs into Downloads without explicit permission. Everything works without it, the build just doesn't happen immediately: it happens the moment you ask Claude about something.
-
-If you want it instant:
-
-**System Settings** → **Privacy & Security** → **Full Disk Access** → **+** → **Cmd+Shift+G** → type `~/Applications` → pick **ChatMarker Sync**.
+The first time, macOS may ask whether Claude (or Terminal) may open your Downloads folder. Say yes, that's where the exports land. Pressed no by accident? **System Settings** → **Privacy & Security** → **Files and Folders**.
 
 ---
 
@@ -194,10 +198,10 @@ If Claude Desktop went on after the installer ran, just run the command from 3.1
 **I want to see what's actually installed:**
 
 ```bash
-bash ~/.chatmarker/diagnose-agent.sh
+~/.chatmarker/venv/bin/python ~/.chatmarker/library.py --check
 ```
 
-Shows what's installed, where the library is, whether the agent is running and what's in the log.
+Shows where the library is, whether macOS lets it in, and what's missing.
 
 **I want to remove all of it:**
 
@@ -213,4 +217,4 @@ The highlights and the library stay, only the machinery goes. The script comes o
 
 Nowhere. No server, no account, no signup, nothing gets sent anywhere.
 
-Highlights sit in the extension's storage inside your browser. The export lands in Downloads. The library is an ordinary folder on disk. Google Drive, if you have it, is used as a plain synced folder: no keys, no third-party access to the account.
+Highlights sit in the extension's storage inside your browser. The export lands in Downloads. The library is an ordinary folder on disk. If you ask an AI, the highlights you send go to that AI.

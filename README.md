@@ -36,7 +36,9 @@ No such switch? Your Chrome is older. Then: `chrome://extensions` → top right 
 
 **Step 4.** Open any article and reload the page (Cmd+R). A round button appears in the bottom right. Select some text and you'll see the color popup.
 
-**Step 5, for reading your highlights back.** Download [Highlights Viewer.html](https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/Highlights%20Viewer.html) (right click → Save link as). Open the file by double-clicking it and drag in `highlights.json`, the one the panel saves with **Export to library**.
+**Step 5, for PDFs.** Install [the second script](https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/chat-marker-pdf.user.js) the same way. PDFs in Chrome get a yellow button, **Highlight in this PDF**. Press it and the PDF opens in a reader where the marker works, and every highlight remembers its page number.
+
+**Step 6, for reading your highlights back.** Download [Highlights Viewer.html](https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/Highlights%20Viewer.html) (right click → Save link as). Open the file by double-clicking it and drag in `highlights.json`, the one the panel saves with **Export to library**.
 
 ![The viewer](docs/img/viewer-loaded.jpg)
 
@@ -46,7 +48,7 @@ This is enough for a long time. The rest is for when you want it all filed away 
 
 ## Level 2. A library that builds itself
 
-One command in the terminal. Python, Google Drive, programming: none of it needs to be there beforehand, the installer sorts it out.
+One command in the terminal. Python, programming: none of it needs to be there beforehand, the installer sorts it out.
 
 Open Terminal (Cmd+Space, type "Terminal"), paste this and hit Enter:
 
@@ -56,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/abdurahhiimov/chat-marker-en/main/i
 
 It won't ask for an admin password. Nothing touches the system: it all lives in two folders and both come off with one command.
 
-If there's no Python on the Mac, the installer downloads its own, just for itself. If there's no Google Drive, the library goes into Documents and it says so.
+If there's no Python on the Mac, the installer downloads its own, just for itself. The library is an ordinary folder, `AI Highlights` in your home folder. Want it somewhere else? Put the path in front: `curl … | CHATMARKER_ROOT="/your/folder" bash`.
 
 What you end up with: a folder where exports arrive on their own and get filed by topic, by page and by date. Plus an index, a spreadsheet and the same dashboard, built for you this time.
 
@@ -74,9 +76,11 @@ AI Highlights/
 
 Exports **merge**, they don't overwrite. You can export from two computers and lose nothing. Deleting a highlight in the browser deletes it from the library too, but a highlight pushed out of the browser's buffer stays: the library is the archive.
 
-## Level 3. Ask in plain words
+## Level 3. Ask any AI
 
-If Claude Desktop is installed, the installer connects the library to it. After that you don't have to go looking:
+**With any AI, nothing to connect.** Open `Dashboard.html`, pick a topic and press **Ask AI to sort it out**. Choose Claude, ChatGPT or Gemini, or just copy the prompt. Your highlights, notes and source links go into the prompt, you paste it into the chat. From the side panel it's even shorter: **Into the input** drops the filtered highlights into the chat you have open.
+
+**With a connection, the AI searches the library itself.** The installer hooks up Claude Desktop if it's there. For any other app that can start a local MCP server, the settings are in `~/.chatmarker/mcp.json`. After that you don't have to go looking:
 
 > what have I collected on hiring
 
@@ -84,13 +88,13 @@ If Claude Desktop is installed, the installer connects the library to it. After 
 
 > show me the red ones, that's the stuff I meant to come back to
 
-Claude goes into the library itself and searches by topic, color, source and date. After installing, restart Claude Desktop with **Cmd+Q**. Just closing the window isn't enough.
+It searches by topic, color, source and date. After installing, restart Claude Desktop with **Cmd+Q**. Just closing the window isn't enough.
 
-## Capture outside the browser: PDF, Word, Preview
+## Capture outside the browser: Word, PowerPoint, Preview
 
-Level 2 has an important add-on: [Hammerspoon](https://www.hammerspoon.org). Without it you can only highlight on web pages, and PDFs in the browser can't be highlighted at all, because Chrome draws them with no text layer. Work documents are exactly PDF and Word, so this part covers about half of real use.
+PDFs open in the browser, see step 5 above. For everything else there's a small add-on, [Hammerspoon](https://www.hammerspoon.org): one hotkey saves the selected text from any app.
 
-Install Hammerspoon (Download, then drag it to Applications) and run `bash ~/.chatmarker/update.sh`. The config writes itself. After that, in any app: select text → `⌃⌥⌘1…4` → the highlight is in your library, tagged with which app and window it came from.
+Install Hammerspoon (Download, then drag it to Applications) and run `bash ~/.chatmarker/update.sh`. The config writes itself. After that, in any app: select text → `⌃⌥⌘1…4` → the highlight is in your library, tagged with which app and window it came from. It saves the text, it doesn't paint anything inside the document.
 
 | Hotkey | What it does |
 |---|---|
@@ -101,7 +105,7 @@ Install Hammerspoon (Download, then drag it to Applications) and run `bash ~/.ch
 | `⌃⌥⌘N` | capture and write a note with a topic right away |
 | `⌃⌥⌘O` | open the library folder |
 
-From Preview, a highlight also remembers the PDF page number, so the "to the spot" link in the dashboard opens the document right on it.
+From Preview, a highlight also remembers the PDF page number.
 
 Why three modifier keys instead of Alt plus a digit: Alt+1…4 is already taken by the browser marker. Shorten it and the browser side breaks, quietly.
 
@@ -109,21 +113,29 @@ The first time you run it, Hammerspoon asks for Accessibility permission. Withou
 
 ## Living with it
 
-You mark things as you read, without stopping. Every few days you press **Export to library** in the panel, and there's a counter next to it showing how many haven't gone yet. From there you either drop the file into the viewer or, on level 2, it makes its own way into the library.
+You mark things as you read, without stopping. The script exports on its own every ten minutes when there's something to send, or right away with **Export to library** in the panel. From there you either drop the file into the viewer or, on level 2, it makes its own way into the library.
 
-The export has to land in the Downloads folder itself or one level down (`Downloads/Highlights`, say). The automation doesn't look any deeper. Instant pickup by the background agent only works for the root of Downloads; from a subfolder, files get collected at the next build or the next time you ask Claude something.
+**When does the library refresh?** While your AI app is open, every ten minutes and before every question. Without one, double-click **Refresh library** in the Documents/Chat Marker folder.
 
-Hotkeys: `Alt+1…4` for color without taking your hands off the keyboard, `Alt+H` for the side panel.
+The export has to land in the Downloads folder itself or one level down (`Downloads/Highlights`, say). The automation doesn't look any deeper.
 
-Topics: write a note with a hash in it, "worth checking #hiring", and the highlight lands in that topic. In the panel, topics become filters, and the ones you already use sit under the note field so you don't have to remember how you phrased it.
+Hotkeys: `Alt+1…9` puts the selection into one of your recent topics, `Alt+H` opens the side panel.
+
+Topics: press **＋** in the popup and type a name. In the panel, topics become filters, and the last two sit right in the popup.
+
+**English or Russian:** the button is at the bottom of the side panel.
 
 ![Topics](docs/img/4-tags.jpg)
 
 ## Where the data goes
 
-Nowhere. Highlights sit in the extension's storage inside your browser, the export lands in Downloads, the library is a folder on your disk (or in your own Google Drive, if you have it). This thing has no server, no account and no signup.
+Nowhere. Highlights sit in Tampermonkey's storage inside your browser, the export lands in Downloads, the library is a folder on your disk. This thing has no server, no account and no signup.
 
-Google Drive gets used as an ordinary synced folder. No OAuth, no keys, no third-party access to the account.
+Websites can't read your highlights. They're kept out of the page's own storage, and the panel is closed off from the page. (Versions up to 1.2.1 got this wrong, see the [changelog](CHANGELOG.md).)
+
+If you ask an AI, the highlights you send go to that AI, and only then.
+
+The PDF reader takes fonts from a public CDN (jsDelivr) when a PDF doesn't carry its own. The PDF itself isn't sent anywhere.
 
 ## If something isn't working
 
@@ -131,11 +143,17 @@ Google Drive gets used as an ordinary synced folder. No OAuth, no keys, no third
 
 **A highlight disappeared after a reload.** The text on the page changed, which happens on sites with a lot of movement. The highlight isn't lost, it's in the panel and in the export, it just couldn't be painted onto the new text.
 
-**Claude doesn't see the library.** It wasn't restarted with Cmd+Q. To check the server is registered: `cat "$HOME/Library/Application Support/Claude/claude_desktop_config.json"`
+**No yellow button on a PDF.** It shows up when the address contains "pdf". For files on your disk, also turn on **Allow access to file URLs** for Tampermonkey (right-click the icon → Manage extension).
 
-**The library isn't updating.** Run the build by hand and read the error: `~/.chatmarker/venv/bin/python ~/.chatmarker/library.py`
+**A local PDF asks me to pick the file.** That's Tampermonkey's default. Pick it once and carry on, or open Tampermonkey's Settings → Config mode **Advanced** → Security → allow scripts to access **all local files**.
 
-**Something else.** `bash ~/.chatmarker/diagnose-agent.sh` shows what's installed, what isn't and where it broke.
+**The PDF is a scan.** There's no text in it, so there's nothing to highlight. The reader says so.
+
+**The library isn't updating, or the AI doesn't see it.** This shows what's in the way:
+
+```bash
+~/.chatmarker/venv/bin/python ~/.chatmarker/library.py --check
+```
 
 ## Update and remove
 
@@ -144,19 +162,23 @@ bash ~/.chatmarker/update.sh      # get the current version
 bash ~/.chatmarker/uninstall.sh   # remove everything it installed
 ```
 
-Removing doesn't touch the library of highlights or the Documents/Chat Marker folder. The script comes out of Tampermonkey by hand, from the extension's dashboard.
+If you've edited the installed files by hand, the update notices, makes a copy and asks before replacing them. The browser scripts update through Tampermonkey. If you've changed those yourself, turn off updates for them in Tampermonkey, or the next version will replace yours.
+
+Removing doesn't touch the library of highlights or the Documents/Chat Marker folder. The scripts come out of Tampermonkey by hand, from the extension's dashboard.
 
 ## What's inside
 
 | | |
 |---|---|
-| `chat-marker.user.js` | the marker itself, the script for Tampermonkey |
+| `chat-marker.user.js` | the marker itself, both languages |
+| `chat-marker-pdf.user.js` | the button and the reader for PDFs |
 | `Highlights Viewer.html` | the standalone viewer, works with nothing else installed |
 | `install.sh` | the installer for levels 2 and 3 |
 | `scripts/library.py` | the library builder |
-| `scripts/highlights_mcp.py` | the bridge to Claude Desktop |
+| `scripts/highlights_mcp.py` | the bridge to AI apps |
 | `docs/Chat Marker — manual.html` | the full manual with screenshots |
-| `extras/chatmarker.skill` | a skill for Claude with the project's context, if you plan to work on it |
+| `ru/` | the Russian docs, and what the Russian edition needs to keep updating |
+| `tests/`, `DEVELOPMENT.md` | for those who want to change something |
 
 The step-by-step version for anyone who's seen a terminal twice is in [INSTALL.md](INSTALL.md).
 

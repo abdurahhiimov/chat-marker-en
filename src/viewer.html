@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="⟦en¦ru⟧"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>⟦Highlights — viewer¦Выдержки — просмотр⟧</title>
+<style>
+  :root { color-scheme: dark; --line:rgba(255,255,255,.1); --dim:#8b8d96; --fg:#eceef3;
+          --glass:rgba(20,21,26,.66); }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:#0b0c0f; color:var(--fg);
+         font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;
+         display:flex; align-items:center; justify-content:center; padding:28px; }
+  body::before { content:""; position:fixed; inset:-20%; z-index:-1; pointer-events:none;
+    background:
+      radial-gradient(50% 40% at 18% 10%, rgba(90,124,255,.20), transparent 60%),
+      radial-gradient(45% 40% at 86% 20%, rgba(190,110,255,.15), transparent 60%),
+      radial-gradient(50% 45% at 60% 94%, rgba(60,190,180,.12), transparent 60%); }
+  .wrap { width:100%; max-width:620px; }
+  h1 { margin:0 0 6px; font-size:26px; font-weight:650; letter-spacing:-.02em; }
+  .sub { color:var(--dim); font-size:14px; margin-bottom:22px; }
+  /* label is inline by default — without display:block the padding and centering do nothing */
+  .drop { display:block; border:1.5px dashed rgba(255,255,255,.22); border-radius:22px; padding:44px 26px;
+          text-align:center; cursor:pointer; transition:border-color .15s, background .15s;
+          background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.015));
+          -webkit-backdrop-filter:blur(24px); backdrop-filter:blur(24px); }
+  .drop:hover, .drop.hot { border-color:rgba(120,150,255,.75); background:rgba(90,124,255,.1); }
+  .drop svg { width:38px; height:38px; stroke:#8fa8ff; fill:none; stroke-width:1.6;
+              stroke-linecap:round; stroke-linejoin:round; margin-bottom:12px; }
+  .drop b { display:block; font-size:16px; font-weight:600; margin-bottom:5px; }
+  .drop span { color:var(--dim); font-size:13.5px; }
+  .hint { margin-top:20px; color:#6f7178; font-size:13px; line-height:1.75; }
+  .hint code { background:rgba(255,255,255,.07); border-radius:6px; padding:1px 6px;
+               font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; }
+  .err { margin-top:16px; color:#ff9a9a; font-size:13.5px; min-height:20px; }
+  input[type=file] { display:none; }
+</style></head>
+<body>
+<div class="wrap">
+  <h1>⟦Highlights¦Выдержки⟧</h1>
+  <div class="sub">⟦A look at the export from the marker. Nothing gets installed and the file goes nowhere — it's all worked out right here, in the browser¦Просмотр выгрузки из маркера. Ничего не устанавливается, файл никуда не уходит — всё считается прямо здесь, в браузере⟧.</div>
+
+  <label class="drop" id="drop">
+    <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+    <b>⟦Drag highlights.json in here¦Перетащи сюда highlights.json⟧</b>
+    <span>⟦or click and pick the file¦или нажми и выбери файл⟧</span>
+    <input type="file" id="file" accept=".json,application/json" multiple>
+  </label>
+
+  <div class="err" id="err"></div>
+
+  <div class="hint">
+    ⟦The file comes from the marker's panel in the browser: <code>Alt+H</code> → "Export to library"¦Файл берётся из панели маркера в браузере: <code>Alt+H</code> → «Выгрузить в библиотеку»⟧.
+    ⟦It lands in Downloads¦Он падает в «Загрузки»⟧.<br>
+    ⟦You can drop several files from different computers at once — they merge, nothing gets lost¦Можно кинуть сразу несколько файлов с разных компьютеров, они сольются, ничего не потеряется⟧.
+  </div>
+</div>
+
+<script type="text/plain" id="tpl">__TEMPLATE__</script>
+<script>
+const NO_TAG_COLOR = "#b0b3ba";
+/* In python \w covers letters beyond ASCII, in JS it doesn't. Spell the classes
+   out, otherwise topics written as hashtags in a note would only be found in ASCII. */
+const TAG_RE = /#(\p{L}[\p{L}\p{N}_-]{1,39})/gu;
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+
+const NAMED_COLORS = { yellow: "#ffd54f", green: "#81c784", blue: "#64b5f6", red: "#ef9a9a" };   // desktop captures
+const safeColor = v => { const c = NAMED_COLORS[v] || v; return (typeof c === "string" && HEX_RE.test(c)) ? c : NO_TAG_COLOR; };
+
+/* The same rules as in library.py: new format has a tag field, old one has hashtags in the note. */
+function tagsOf(h) {
+  const raw = h.tag;
+  if (typeof raw === "string" && raw.trim()) return [raw.trim().toLowerCase()];
+  const sl = h.slug;
+  if (typeof sl === "string" && sl.trim()) return [sl.trim().toLowerCase()];
+  if (Array.isArray(h.tags) && h.tags.length) {
+    return h.tags.map(t => String(t).trim().toLowerCase()).filter(Boolean);
+  }
+  const out = new Set();
+  let m; TAG_RE.lastIndex = 0;
+  while ((m = TAG_RE.exec(String(h.note || "")))) out.add(m[1].toLowerCase());
+  return [...out].sort();
+}
+
+function fmtOf(h) {
+  if (Array.isArray(h.fmt)) return h.fmt.filter(x => x === "b" || x === "u" || x === "s");
+  return ({ bold:["b"], under:["u"], strike:["s"] })[h.style] || [];
+}
+
+/* Merging several exports — the same logic the builder uses: a fresh record beats
+   its own older version, and only what has a tombstone gets deleted. */
+function mergeAll(files) {
+  const byId = new Map(), tagsByName = new Map();
+  const dead = new Set(), deadTags = new Set();
+  let seen = 0;
+
+  for (const raw of files) {
+    const list = Array.isArray(raw) ? raw : (Array.isArray(raw.highlights) ? raw.highlights : []);
+    for (const h of list) {
+      if (!h || typeof h !== "object") continue;
+      const id = String(h.id || ("auto-" + (seen++)));
+      byId.set(id, h);
+    }
+    for (const t of (Array.isArray(raw.tags) ? raw.tags : [])) {
+      if (!t || typeof t !== "object" || !t.name) continue;
+      const n = String(t.name).trim().toLowerCase();
+      if (n) { tagsByName.set(n, t); deadTags.delete(n); }
+    }
+    for (const d of (Array.isArray(raw.deleted) ? raw.deleted : [])) dead.add(String(d));
+    for (const d of (Array.isArray(raw.deletedTags) ? raw.deletedTags : [])) {
+      const n = String(d).trim().toLowerCase();
+      if (!tagsByName.has(n)) deadTags.add(n);
+    }
+  }
+  for (const d of dead) byId.delete(d);
+
+  const palette = {};
+  for (const [n, t] of tagsByName) if (!deadTags.has(n)) palette[n] = safeColor(t.color);
+
+  const docs = [];
+  for (const [n, t] of tagsByName) if (!deadTags.has(n) && t.doc === true) docs.push(n);
+
+  const items = [...byId.values()].sort((a, b) =>
+    String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+
+  const payload = items.map(h => {
+    const rawUrl = String(h.url || "");
+    /* The same as link_base() in library.py: a PDF link is the address plus the page. */
+    const p = Math.max(0, parseInt(h.page, 10) || 0);
+    const u = p && rawUrl ? rawUrl.split("#")[0] + "#page=" + p
+            : rawUrl.startsWith("file:") ? rawUrl : rawUrl.split("#")[0];
+    return {
+      d: String(h.createdAt || "").slice(0, 10),
+      t: String(h.text || ""),
+      fm: fmtOf(h),
+      n: String(h.note || ""),
+      s: String(h.title || ""),
+      u,
+      p,
+      g: tagsOf(h).filter(t => !deadTags.has(t)),
+      c: safeColor(h.color),
+      ts: String(h.createdAt || ""),
+    };
+  });
+
+  /* A topic missing from the tag list takes its color from its own highlights,
+     otherwise it shows up gray on the dashboard though it was colored on the page. */
+  for (const h of payload) {
+    for (const t of h.g) if (!palette[t] && h.c !== NO_TAG_COLOR) palette[t] = h.c;
+  }
+  return { payload, palette, docs: docs.sort() };
+}
+
+/* Exactly the escaping the builder does: "</" inside the data would close the
+   script block, and U+2028/2029 break the string in older engines. */
+const js = v => JSON.stringify(v)
+  .replace(/<\//g, "<\\/")
+  .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+
+function show({ payload, palette, docs }) {
+  const tpl = document.getElementById("tpl").textContent.split("<\\/script>").join("</" + "script>");
+  const page = tpl
+    // functions, not strings: in a plain replacement "$&" from somebody's highlight is a command
+    .replace("__PALETTE__", () => js(palette))
+    .replace("__NOTAG__", () => js(NO_TAG_COLOR))
+    .replace("__DOCS__", () => js(docs))
+    .replace("__DATA__", () => js(payload));
+  document.open();
+  document.write(page);
+  document.close();
+}
+
+const err = m => { document.getElementById("err").textContent = m || ""; };
+
+async function handle(fileList) {
+  err("");
+  const files = [...fileList].filter(f => /\.json$/i.test(f.name));
+  if (!files.length) return err("⟦It needs a .json file — the one the marker exports¦Нужен файл .json — тот, что скачивает маркер⟧.");
+
+  const parsed = [];
+  for (const f of files) {
+    let raw;
+    try { raw = JSON.parse(await f.text()); }
+    catch { return err(`⟦The file "${f.name}" doesn't read as JSON. Export it again¦Файл «${f.name}» не читается как JSON. Скачай выгрузку заново⟧.`); }
+    if (!raw || typeof raw !== "object") return err(`⟦The file "${f.name}" is empty or the wrong shape¦Файл «${f.name}» пустой или не той формы⟧.`);
+    parsed.push(raw);
+  }
+
+  const res = mergeAll(parsed);
+  if (!res.payload.length) return err("⟦There isn't a single highlight in the file¦В файле нет ни одной выдержки⟧.");
+  show(res);
+}
+
+const drop = document.getElementById("drop");
+document.getElementById("file").addEventListener("change", e => handle(e.target.files));
+["dragenter", "dragover"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.add("hot");
+}));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.remove("hot");
+}));
+drop.addEventListener("drop", e => handle(e.dataTransfer.files));
+/* Missing the frame shouldn't open the file on top of the page. */
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => e.preventDefault());
+</script>
+</body></html>
